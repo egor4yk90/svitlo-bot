@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Стежить за графіком відключень на alerts.energy і шле зміни в Telegram.
-Додатково: попередження за ~5 хв до вимкнення/увімкнення світла.
-Залежності: pip install requests beautifulsoup4 tzdata
+Попередження за ~5 хв до вимкнення/увімкнення світла.
+Залежності: pip install curl_cffi beautifulsoup4 tzdata
 """
 import json
 import os
@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import requests
+from curl_cffi import requests          # <-- заміна requests на curl_cffi
 from bs4 import BeautifulSoup
 
 # --- Налаштування -----------------------------------------------------------
@@ -21,26 +21,8 @@ BASE = "https://alerts.energy/vinnytska-oblast/vinnytsiaoblenergo/4.2"
 PAGES = {"сьогодні": BASE, "завтра": BASE + "/zavtra"}
 STATE_FILE = Path(__file__).with_name("state.json")
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-    "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Connection": "keep-alive",
-    "Upgrade-Insecure-Requests": "1",
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
-    "Sec-Fetch-User": "?1",
-    "Cache-Control": "max-age=0",
-}
-
-SESSION = requests.Session()
-SESSION.headers.update(HEADERS)
+# Імітація Chrome на рівні TLS (обходить Cloudflare fingerprinting)
+IMPERSONATE = "chrome120"
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
@@ -70,19 +52,18 @@ def parse_page(html: str):
 def fetch(url: str, retries: int = 3):
     for attempt in range(1, retries + 1):
         try:
-            r = SESSION.get(url, timeout=30)
+            r = requests.get(
+                url,
+                impersonate=IMPERSONATE,   # <-- ключовий параметр
+                timeout=30,
+                headers={"Accept-Language": "uk-UA,uk;q=0.9,en;q=0.7"},
+            )
             if r.status_code != 200:
                 print(f"[!] {url}: HTTP {r.status_code}", file=sys.stderr)
                 return None
             return parse_page(r.text)
-        except requests.exceptions.ConnectionError as e:
+        except Exception as e:
             print(f"[!] Спроба {attempt}/{retries}: {e}", file=sys.stderr)
-            if attempt < retries:
-                time.sleep(10 * attempt)
-            else:
-                return None
-        except requests.exceptions.Timeout:
-            print(f"[!] Спроба {attempt}/{retries}: timeout", file=sys.stderr)
             if attempt < retries:
                 time.sleep(10 * attempt)
             else:
