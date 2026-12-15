@@ -7,6 +7,7 @@
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -37,7 +38,6 @@ def fetch_json(retries: int = 3):
         except Exception as e:
             print(f"[!] Спроба {attempt}/{retries}: {e}", file=sys.stderr)
             if attempt < retries:
-                import time
                 time.sleep(5 * attempt)
     return None
 
