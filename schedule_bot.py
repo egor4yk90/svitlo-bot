@@ -22,7 +22,7 @@ PAGES = {"сьогодні": BASE, "завтра": BASE + "/zavtra"}
 STATE_FILE = Path(__file__).with_name("state.json")
 
 # Імітація Chrome на рівні TLS (обходить Cloudflare fingerprinting)
-IMPERSONATE = "chrome120"
+IMPERSONATE = "chrome133"
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
