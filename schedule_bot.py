@@ -138,8 +138,11 @@ def fmt_intervals(intervals):
     return "\n".join(f"• {i}" for i in intervals)
 
 def to_dt(timestamp: int, hour: int, minute: int = 0):
-    """Unix timestamp + година -> datetime."""
+    """Unix timestamp + година -> datetime. 24:00 = північ наступного дня."""
     dt = datetime.fromtimestamp(timestamp, tz=TZ)
+    if hour == 24:
+        dt = dt + timedelta(days=1)
+        hour = 0
     return dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
 def check_alerts(date_str: str, intervals, state, timestamp: int):
