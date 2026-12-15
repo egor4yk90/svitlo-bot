@@ -87,7 +87,7 @@ def total_hours(intervals):
 
 
 def main():
-    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    state = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
 
     for label, url in PAGES.items():
         result = fetch(url)
@@ -120,7 +120,7 @@ def main():
 
     # лишаємо в стані лише останні 6 записів
     state = dict(list(state.items())[-6:])
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
