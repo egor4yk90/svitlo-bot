@@ -1,27 +1,24 @@
 #!/usr/bin/env python3
 """
-Стежить за графіком відключень на alerts.energy і шле зміни в Telegram.
-Попередження за ~5 хв до вимкнення/увімкнення світла.
-Залежності: pip install curl_cffi beautifulsoup4 tzdata
+Використовує Playwright для імітації реального браузера.
+Залежності: pip install playwright beautifulsoup4 tzdata
+Після встановлення: playwright install chromium
 """
 import json
 import os
 import re
 import sys
-import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from curl_cffi import requests
+from playwright.sync_api import sync_playwright
 from bs4 import BeautifulSoup
 
 # --- Налаштування -----------------------------------------------------------
 BASE = "https://alerts.energy/vinnytska-oblast/vinnytsiaoblenergo/4.2"
 PAGES = {"сьогодні": BASE, "завтра": BASE + "/zavtra"}
 STATE_FILE = Path(__file__).with_name("state.json")
-
-IMPERSONATE = "chrome131"  # <-- оновлено
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
@@ -48,26 +45,21 @@ def parse_page(html: str):
 
     return date, intervals
 
-def fetch(url: str, retries: int = 3):
+def fetch(url: str, retries: int = 2):
     for attempt in range(1, retries + 1):
         try:
-            r = requests.get(
-                url,
-                impersonate=IMPERSONATE,
-                timeout=30,
-                headers={"Accept-Language": "uk-UA,uk;q=0.9,en;q=0.7"},
-                http_version="1.1",  # <-- примусовий HTTP/1.1
-            )
-            if r.status_code != 200:
-                print(f"[!] {url}: HTTP {r.status_code}", file=sys.stderr)
-                return None
-            return parse_page(r.text)
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                page = browser.new_page()
+                page.goto(url, wait_until="networkidle", timeout=30000)
+                html = page.content()
+                browser.close()
+            return parse_page(html)
         except Exception as e:
             print(f"[!] Спроба {attempt}/{retries}: {e}", file=sys.stderr)
             if attempt < retries:
-                time.sleep(10 * attempt)
-            else:
-                return None
+                import time
+                time.sleep(5)
     return None
 
 # --- Telegram ---------------------------------------------------------------
@@ -76,6 +68,7 @@ def send(text: str):
         print("[TG не налаштовано] " + text)
         return
     try:
+        import requests
         requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
             data={"chat_id": TG_CHAT, "text": text},
