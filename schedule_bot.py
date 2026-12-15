@@ -87,7 +87,10 @@ def total_hours(intervals):
 
 
 def main():
-    state = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
+    try:
+    state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    state = {}
 
     for label, url in PAGES.items():
         result = fetch(url)
