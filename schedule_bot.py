@@ -46,11 +46,14 @@ def parse_schedule(data: dict, timestamp: int):
     """
     Перетворює JSON у список інтервалів відключень.
     
-    Формат JSON: кожна година (1-24) має статус:
-    - "yes" — світло є
-    - "no" — світла немає весь час
-    - "first" — світла немає в першій половині (00-30 хв)
-    - "second" — світла немає в другій половині (30-60 хв)
+    У JSON година N відповідає часовому слоту (N-1):00 - N:00.
+    Наприклад, година 5 = слот 04:00-05:00.
+    
+    Статуси:
+    - "yes"    — світло є весь слот
+    - "no"     — світла немає весь слот
+    - "first"  — світла немає в першій половині слоту (XX:00-XX:30)
+    - "second" — світла немає в другій половині слоту (XX:30-XX+1:00)
     """
     day_data = data.get("fact", {}).get("data", {}).get(str(timestamp), {})
     queue_data = day_data.get(QUEUE, {})
@@ -68,27 +71,27 @@ def parse_schedule(data: dict, timestamp: int):
         if status == "yes":
             # Світло є — завершуємо поточний інтервал
             if current_start is not None:
-                intervals.append(f"{current_start:02d}:00-{hour:02d}:00")
+                # Кінець відключення = початок цього слоту = (hour-1):00
+                intervals.append(f"{current_start:02d}:00-{hour-1:02d}:00")
                 current_start = None
         elif status == "no":
             # Світла немає весь час
             if current_start is None:
                 current_start = hour - 1
         elif status == "first":
-            # Немає в першій половині (XX:00-XX:30)
+            # Немає в першій половині слоту ((hour-1):00 - (hour-1):30)
             if current_start is None:
                 current_start = hour - 1
             intervals.append(f"{current_start:02d}:00-{hour-1:02d}:30")
             current_start = None
-            # Друга половина — світло є, пропускаємо
         elif status == "second":
-            # Немає в другій половині (XX:30-XX+1:00)
+            # Немає в другій половині слоту ((hour-1):30 - hour:00)
             if current_start is not None:
                 intervals.append(f"{current_start:02d}:00-{hour-1:02d}:00")
                 current_start = None
             intervals.append(f"{hour-1:02d}:30-{hour:02d}:00")
     
-    # Завершуємо останній інтервал
+    # Завершуємо останній інтервал (якщо день закінчується відключенням)
     if current_start is not None:
         intervals.append(f"{current_start:02d}:00-24:00")
     
