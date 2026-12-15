@@ -9,11 +9,13 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install curl_cffi beautifulsoup4 tzdata
+      - run: |
+          pip install playwright beautifulsoup4 tzdata requests
+          playwright install chromium
       - run: python schedule_bot.py
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
@@ -21,6 +23,6 @@ jobs:
       - name: Save state to repo
         run: |
           git config user.name "svitlo-bot"
-          git config user.email "svitlo-bot@users.noreply.github.com"
+          git config user.email "bot@users.noreply.github.com"
           git add state.json
-          git diff --cached --quiet || (git commit -m "chore: update state.json" && git pull --rebase origin main && git push)
+          git diff --cached --quiet || (git commit -m "chore: update state.json" && git pull --rebase origin main && git push origin HEAD:main)
