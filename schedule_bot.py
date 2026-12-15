@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
 """
 Стежить за графіком відключень на alerts.energy і шле зміни в Telegram.
-
 Запуск раз на N хвилин (cron / Планувальник Windows / GitHub Actions):
-    python schedule_bot.py
-
+python schedule_bot.py
 Потрібні змінні середовища:
-    TG_TOKEN  - токен бота від @BotFather
-    TG_CHAT   - ваш chat id (дізнатись у @userinfobot)
-
+TG_TOKEN  - токен бота від @BotFather
+TG_CHAT   - ваш chat id (дізнатись у @userinfobot)
 Залежності:
-    pip install requests beautifulsoup4
+pip install requests beautifulsoup4
 """
 import json
 import os
 import re
 import sys
 from pathlib import Path
-
 import requests
 from bs4 import BeautifulSoup
 
@@ -34,7 +30,6 @@ HEADERS = {
 }
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
-
 
 # --- Парсинг ----------------------------------------------------------------
 def parse_page(html: str):
@@ -54,8 +49,8 @@ def parse_page(html: str):
         times = [t.get_text(strip=True) for t in li.select("strong time")]
         if len(times) == 2:
             intervals.append(f"{times[0]}-{times[1]}")
-    return date, intervals
 
+    return date, intervals
 
 def fetch(url: str):
     r = requests.get(url, headers=HEADERS, timeout=30)
@@ -63,7 +58,6 @@ def fetch(url: str):
         print(f"[!] {url}: HTTP {r.status_code}", file=sys.stderr)
         return None
     return parse_page(r.text)
-
 
 # --- Telegram ---------------------------------------------------------------
 def send(text: str):
@@ -76,26 +70,24 @@ def send(text: str):
         timeout=30,
     ).raise_for_status()
 
-
 # --- Логіка -----------------------------------------------------------------
 def total_hours(intervals):
     def mins(t):
         h, m = t.split(":")
         return int(h) * 60 + int(m)
-
     return sum(mins(b) - mins(a) for a, b in (i.split("-") for i in intervals)) / 60
-
 
 def main():
     try:
-    state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-except (OSError, ValueError):
-    state = {}
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
 
     for label, url in PAGES.items():
         result = fetch(url)
         if result is None:
             continue  # не перезаписуємо стан, якщо дані не отримали
+
         date, new = result
         key = f"{label}:{date}"
         old = state.get(key)
@@ -125,6 +117,8 @@ except (OSError, ValueError):
     state = dict(list(state.items())[-6:])
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
+if __name__ == "__main__":
+    main()
 
 if __name__ == "__main__":
     main()
