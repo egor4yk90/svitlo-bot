@@ -36,7 +36,7 @@ TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
 
 TZ = ZoneInfo("Europe/Kyiv")   # сайт показує київський час
-ALERT_WINDOW = 10              # хв: вікно спрацювання попередження (ціль ~5 хв)
+ALERT_WINDOW = 2500             # хв: вікно спрацювання попередження (ціль ~5 хв)
 
 # --- Парсинг ----------------------------------------------------------------
 def parse_page(html: str):
