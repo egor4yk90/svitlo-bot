@@ -1,66 +1,109 @@
 #!/usr/bin/env python3
 """
-Використовує Playwright для імітації реального браузера.
-Залежності: pip install playwright beautifulsoup4 tzdata
-Після встановлення: playwright install chromium
+Графік відключень для Вінниці (черга 4.2) через JSON від vn-progr.
+Джерело: https://github.com/vn-progr/gpv-voe-vinnytsia
+Залежності: pip install requests tzdata
 """
 import json
 import os
-import re
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from playwright.sync_api import sync_playwright
-from bs4 import BeautifulSoup
+import requests
 
 # --- Налаштування -----------------------------------------------------------
-BASE = "https://alerts.energy/vinnytska-oblast/vinnytsiaoblenergo/4.2"
-PAGES = {"сьогодні": BASE, "завтра": BASE + "/zavtra"}
+JSON_URL = "https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data/Vinnytsiaoblenerho.json"
+QUEUE = "GPV4.2"  # Наша черга
 STATE_FILE = Path(__file__).with_name("state.json")
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
 
 TZ = ZoneInfo("Europe/Kyiv")
-ALERT_WINDOW = 10
+ALERT_WINDOW = 10  # хв: вікно попередження
 
-# --- Парсинг ----------------------------------------------------------------
-def parse_page(html: str):
-    soup = BeautifulSoup(html, "html.parser")
-    summary = soup.select_one("bh-shutdown-summary section.shutdown-summary")
-    if summary is None:
-        return None
-
-    date_el = summary.select_one("header p")
-    m = re.search(r"\d{2}\.\d{2}\.\d{2}", date_el.get_text() if date_el else "")
-    date = m.group(0) if m else "?"
-
-    intervals = []
-    for li in summary.select("ul.summary-intervals > li"):
-        times = [t.get_text(strip=True) for t in li.select("strong time")]
-        if len(times) == 2:
-            intervals.append(f"{times[0]}-{times[1]}")
-
-    return date, intervals
-
-def fetch(url: str, retries: int = 2):
+# --- Завантаження JSON ------------------------------------------------------
+def fetch_json(retries: int = 3):
+    """Завантажує JSON з GitHub (raw файли не блокуються)."""
     for attempt in range(1, retries + 1):
         try:
-            with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
-                page = browser.new_page()
-                page.goto(url, wait_until="networkidle", timeout=30000)
-                html = page.content()
-                browser.close()
-            return parse_page(html)
+            r = requests.get(JSON_URL, timeout=30)
+            if r.status_code != 200:
+                print(f"[!] HTTP {r.status_code}", file=sys.stderr)
+                return None
+            return r.json()
         except Exception as e:
             print(f"[!] Спроба {attempt}/{retries}: {e}", file=sys.stderr)
             if attempt < retries:
                 import time
-                time.sleep(5)
+                time.sleep(5 * attempt)
     return None
+
+# --- Парсинг графіка --------------------------------------------------------
+def parse_schedule(data: dict, timestamp: int):
+    """
+    Перетворює JSON у список інтервалів відключень.
+    
+    Формат JSON: кожна година (1-24) має статус:
+    - "yes" — світло є
+    - "no" — світла немає весь час
+    - "first" — світла немає в першій половині (00-30 хв)
+    - "second" — світла немає в другій половині (30-60 хв)
+    """
+    day_data = data.get("fact", {}).get("data", {}).get(str(timestamp), {})
+    queue_data = day_data.get(QUEUE, {})
+    
+    if not queue_data:
+        return None
+    
+    intervals = []
+    current_start = None
+    
+    for hour in range(1, 25):
+        hour_str = str(hour)
+        status = queue_data.get(hour_str, "yes")
+        
+        if status == "yes":
+            # Світло є — завершуємо поточний інтервал
+            if current_start is not None:
+                intervals.append(f"{current_start:02d}:00-{hour:02d}:00")
+                current_start = None
+        elif status == "no":
+            # Світла немає весь час
+            if current_start is None:
+                current_start = hour - 1
+        elif status == "first":
+            # Немає в першій половині (XX:00-XX:30)
+            if current_start is None:
+                current_start = hour - 1
+            intervals.append(f"{current_start:02d}:00-{hour-1:02d}:30")
+            current_start = None
+            # Друга половина — світло є, пропускаємо
+        elif status == "second":
+            # Немає в другій половині (XX:30-XX+1:00)
+            if current_start is not None:
+                intervals.append(f"{current_start:02d}:00-{hour-1:02d}:00")
+                current_start = None
+            intervals.append(f"{hour-1:02d}:30-{hour:02d}:00")
+    
+    # Завершуємо останній інтервал
+    if current_start is not None:
+        intervals.append(f"{current_start:02d}:00-24:00")
+    
+    return intervals
+
+def get_timestamps(data: dict):
+    """Отримує timestamp сьогодні і завтра."""
+    today_ts = data.get("fact", {}).get("today")
+    if today_ts is None:
+        return None, None
+    
+    today = int(today_ts)
+    tomorrow = today + 86400  # +24 години
+    
+    return today, tomorrow
 
 # --- Telegram ---------------------------------------------------------------
 def send(text: str):
@@ -68,7 +111,6 @@ def send(text: str):
         print("[TG не налаштовано] " + text)
         return
     try:
-        import requests
         requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
             data={"chat_id": TG_CHAT, "text": text},
@@ -80,50 +122,58 @@ def send(text: str):
 
 # --- Логіка -----------------------------------------------------------------
 def total_hours(intervals):
-    def mins(t):
-        h, m = t.split(":")
-        return int(h) * 60 + int(m)
-    return sum(mins(b) - mins(a) for a, b in (i.split("-") for i in intervals)) / 60
+    """Рахує загальну кількість годин без світла."""
+    total = 0
+    for interval in intervals:
+        start_str, end_str = interval.split("-")
+        start_h, start_m = map(int, start_str.split(":"))
+        end_h, end_m = map(int, end_str.split(":"))
+        start_minutes = start_h * 60 + start_m
+        end_minutes = end_h * 60 + end_m
+        total += (end_minutes - start_minutes) / 60
+    return total
 
 def fmt_intervals(intervals):
+    """Кожен інтервал з нового рядка."""
     return "\n".join(f"• {i}" for i in intervals)
 
-def to_dt(date_str: str, hhmm: str):
-    d, m, y = date_str.split(".")
-    day = datetime(int("20" + y), int(m), int(d), tzinfo=TZ)
-    h, mi = hhmm.split(":")
-    h = int(h)
-    if h == 24:
-        return day + timedelta(days=1)
-    return day.replace(hour=h, minute=int(mi))
+def to_dt(timestamp: int, hour: int, minute: int = 0):
+    """Unix timestamp + година -> datetime."""
+    dt = datetime.fromtimestamp(timestamp, tz=TZ)
+    return dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
-def check_alerts(date: str, intervals, state):
-    if date == "?" or not intervals:
+def check_alerts(date_str: str, intervals, state, timestamp: int):
+    """Попередження за ~5 хв до вимкнення/увімкнення."""
+    if not intervals:
         return
+    
     now = datetime.now(TZ)
     notified = state.setdefault("notified", [])
-
-    for itv in intervals:
-        try:
-            start_s, end_s = itv.split("-")
-            start = to_dt(date, start_s)
-            end = to_dt(date, end_s)
-            if end <= start:
-                end += timedelta(days=1)
-        except ValueError:
-            continue
-
-        for kind, moment, emoji, verb in (
-            ("start", start, "⚡", "вимкнуть"),
-            ("end",   end,   "💡", "увімкнуть"),
-        ):
+    
+    for interval in intervals:
+        start_str, end_str = interval.split("-")
+        start_h, start_m = map(int, start_str.split(":"))
+        end_h, end_m = map(int, end_str.split(":"))
+        
+        start_dt = to_dt(timestamp, start_h, start_m)
+        end_dt = to_dt(timestamp, end_h, end_m)
+        
+        if end_dt <= start_dt:
+            end_dt += timedelta(days=1)
+        
+        for kind, moment, emoji, verb in [
+            ("start", start_dt, "⚡", "вимкнуть"),
+            ("end", end_dt, "💡", "увімкнуть"),
+        ]:
             delta = (moment - now).total_seconds() / 60
-            key = f"{date}|{itv}|{kind}"
+            key = f"{date_str}|{interval}|{kind}"
+            
             if 0.5 < delta <= ALERT_WINDOW and key not in notified:
-                msg = f"{emoji} Через ~{round(delta)} хв {verb} світло ({itv}, {date})"
+                msg = f"{emoji} Через ~{round(delta)} хв {verb} світло ({interval}, {date_str})"
                 send(msg)
                 notified.append(key)
-
+    
+    # Очищаємо старі попередження
     today = now.strftime("%d.%m.%y")
     yesterday = (now - timedelta(days=1)).strftime("%d.%m.%y")
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yesterday)]
@@ -134,38 +184,78 @@ def main():
     except (OSError, ValueError):
         state = {}
 
-    for label, url in PAGES.items():
-        result = fetch(url)
-        if result is None:
-            continue
+    data = fetch_json()
+    if data is None:
+        print("[!] Не вдалось завантажити JSON", file=sys.stderr)
+        return
 
-        date, new = result
-        key = f"{label}:{date}"
+    today_ts, tomorrow_ts = get_timestamps(data)
+    if today_ts is None:
+        print("[!] Немає даних про сьогодні", file=sys.stderr)
+        return
+
+    now = datetime.now(TZ)
+    today_str = now.strftime("%d.%m.%y")
+    tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
+
+    # Обробляємо сьогодні
+    today_intervals = parse_schedule(data, today_ts)
+    if today_intervals is not None:
+        key = f"сьогодні:{today_str}"
         old = state.get(key)
 
         if old is None:
-            if new:
-                msg = (
-                    f"Черга 4.2, {label} ({date}):\n"
-                    f"{fmt_intervals(new)}\n"
-                    f"Усього: {total_hours(new):g} год без світла"
-                )
-                send(msg)
-        elif old != new:
-            added = [i for i in new if i not in old]
-            removed = [i for i in old if i not in new]
-            lines = [f"Графік 4.2 змінився, {label} ({date})"]
+            msg = (
+                f"Черга 4.2, сьогодні ({today_str}):\n"
+                f"{fmt_intervals(today_intervals)}\n"
+                f"Усього: {total_hours(today_intervals):g} год без світла"
+            )
+            send(msg)
+        elif old != today_intervals:
+            added = [i for i in today_intervals if i not in old]
+            removed = [i for i in old if i not in today_intervals]
+            lines = [f"Графік 4.2 змінився, сьогодні ({today_str})"]
             if added:
                 lines.append("Додано:\n" + fmt_intervals(added))
             if removed:
                 lines.append("Прибрано:\n" + fmt_intervals(removed))
-            lines.append("Тепер:\n" + (fmt_intervals(new) if new else "без відключень"))
-            lines.append(f"Усього: {total_hours(new):g} год")
+            lines.append("Тепер:\n" + fmt_intervals(today_intervals))
+            lines.append(f"Усього: {total_hours(today_intervals):g} год")
             send("\n".join(lines))
 
-        state[key] = new
-        check_alerts(date, new, state)
+        state[key] = today_intervals
+        check_alerts(today_str, today_intervals, state, today_ts)
 
+    # Обробляємо завтра
+    if tomorrow_ts is not None:
+        tomorrow_intervals = parse_schedule(data, tomorrow_ts)
+        if tomorrow_intervals is not None:
+            key = f"завтра:{tomorrow_str}"
+            old = state.get(key)
+
+            if old is None:
+                msg = (
+                    f"Черга 4.2, завтра ({tomorrow_str}):\n"
+                    f"{fmt_intervals(tomorrow_intervals)}\n"
+                    f"Усього: {total_hours(tomorrow_intervals):g} год без світла"
+                )
+                send(msg)
+            elif old != tomorrow_intervals:
+                added = [i for i in tomorrow_intervals if i not in old]
+                removed = [i for i in old if i not in tomorrow_intervals]
+                lines = [f"Графік 4.2 змінився, завтра ({tomorrow_str})"]
+                if added:
+                    lines.append("Додано:\n" + fmt_intervals(added))
+                if removed:
+                    lines.append("Прибрано:\n" + fmt_intervals(removed))
+                lines.append("Тепер:\n" + fmt_intervals(tomorrow_intervals))
+                lines.append(f"Усього: {total_hours(tomorrow_intervals):g} год")
+                send("\n".join(lines))
+
+            state[key] = tomorrow_intervals
+            check_alerts(tomorrow_str, tomorrow_intervals, state, tomorrow_ts)
+
+    # Зберігаємо стан
     day_keys = [k for k in state if ":" in k]
     for k in day_keys[:-6]:
         del state[k]
