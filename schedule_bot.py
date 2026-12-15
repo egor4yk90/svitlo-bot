@@ -37,11 +37,10 @@ TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
 
 TZ = ZoneInfo("Europe/Kyiv")
-ALERT_WINDOW = 10  # хв: вікно спрацювання попередження
+ALERT_WINDOW = 10
 
 # --- Парсинг ----------------------------------------------------------------
 def parse_page(html: str):
-    """Повертає (дата, [інтервали]) або None, якщо графіка на сторінці немає."""
     soup = BeautifulSoup(html, "html.parser")
     summary = soup.select_one("bh-shutdown-summary section.shutdown-summary")
     if summary is None:
@@ -60,7 +59,6 @@ def parse_page(html: str):
     return date, intervals
 
 def fetch(url: str, retries: int = 3):
-    """Завантажує сторінку з повторними спробами при помилках з'єднання."""
     for attempt in range(1, retries + 1):
         try:
             r = requests.get(url, headers=HEADERS, timeout=30)
@@ -88,11 +86,15 @@ def send(text: str):
     if not TG_TOKEN or not TG_CHAT:
         print("[TG не налаштовано] " + text)
         return
-    requests.post(
-        f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-        data={"chat_id": TG_CHAT, "text": text},
-        timeout=30,
-    ).raise_for_status()
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+            data={"chat_id": TG_CHAT, "text": text},
+            timeout=30,
+        ).raise_for_status()
+        print(f"[✓] Надіслано: {text[:60]}...")
+    except Exception as e:
+        print(f"[✗] Помилка відправки: {e}", file=sys.stderr)
 
 # --- Логіка -----------------------------------------------------------------
 def total_hours(intervals):
@@ -136,9 +138,10 @@ def check_alerts(date: str, intervals, state):
             delta = (moment - now).total_seconds() / 60
             key = f"{date}|{itv}|{kind}"
             if 0.5 < delta <= ALERT_WINDOW and key not in notified:
-                send(f"{emoji} Через ~{round(delta)} хв {verb} світло "
-                     f"({itv}, {date})")
+                msg = f"{emoji} Через ~{round(delta)} хв {verb} світло ({itv}, {date})"
+                send(msg)
                 notified.append(key)
+                print(f"[✓] Попередження: {msg}")
 
     today = now.strftime("%d.%m.%y")
     yesterday = (now - timedelta(days=1)).strftime("%d.%m.%y")
@@ -153,6 +156,7 @@ def main():
     for label, url in PAGES.items():
         result = fetch(url)
         if result is None:
+            print(f"[!] {label}: не вдалось отримати дані", file=sys.stderr)
             continue
 
         date, new = result
@@ -161,11 +165,12 @@ def main():
 
         if old is None:
             if new:
-                send(
+                msg = (
                     f"Черга 4.2, {label} ({date}):\n"
                     f"{fmt_intervals(new)}\n"
                     f"Усього: {total_hours(new):g} год без світла"
                 )
+                send(msg)
         elif old != new:
             added = [i for i in new if i not in old]
             removed = [i for i in old if i not in new]
@@ -185,6 +190,7 @@ def main():
     for k in day_keys[:-6]:
         del state[k]
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("[✓] state.json оновлено")
 
 if __name__ == "__main__":
     main()
