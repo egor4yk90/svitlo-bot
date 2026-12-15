@@ -2,13 +2,7 @@
 """
 Стежить за графіком відключень на alerts.energy і шле зміни в Telegram.
 Додатково: попередження за ~5 хв до вимкнення/увімкнення світла.
-Запуск раз на N хвилин (cron / Планувальник Windows / GitHub Actions):
-python schedule_bot.py
-Потрібні змінні середовища:
-TG_TOKEN  - токен бота від @BotFather
-TG_CHAT   - ваш chat id (дізнатись у @userinfobot)
-Залежності:
-pip install requests beautifulsoup4 tzdata
+Залежності: pip install requests beautifulsoup4 tzdata
 """
 import json
 import os
@@ -26,13 +20,28 @@ from bs4 import BeautifulSoup
 BASE = "https://alerts.energy/vinnytska-oblast/vinnytsiaoblenergo/4.2"
 PAGES = {"сьогодні": BASE, "завтра": BASE + "/zavtra"}
 STATE_FILE = Path(__file__).with_name("state.json")
+
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0) "
-        "Gecko/20100101 Firefox/130.0"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept-Language": "uk,en;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Cache-Control": "max-age=0",
 }
+
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
+
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
 
@@ -61,7 +70,7 @@ def parse_page(html: str):
 def fetch(url: str, retries: int = 3):
     for attempt in range(1, retries + 1):
         try:
-            r = requests.get(url, headers=HEADERS, timeout=30)
+            r = SESSION.get(url, timeout=30)
             if r.status_code != 200:
                 print(f"[!] {url}: HTTP {r.status_code}", file=sys.stderr)
                 return None
@@ -69,14 +78,13 @@ def fetch(url: str, retries: int = 3):
         except requests.exceptions.ConnectionError as e:
             print(f"[!] Спроба {attempt}/{retries}: {e}", file=sys.stderr)
             if attempt < retries:
-                time.sleep(5 * attempt)
+                time.sleep(10 * attempt)
             else:
-                print(f"[✗] {url}: не вдалось завантажити після {retries} спроб", file=sys.stderr)
                 return None
         except requests.exceptions.Timeout:
             print(f"[!] Спроба {attempt}/{retries}: timeout", file=sys.stderr)
             if attempt < retries:
-                time.sleep(5 * attempt)
+                time.sleep(10 * attempt)
             else:
                 return None
     return None
@@ -106,7 +114,7 @@ def total_hours(intervals):
 def fmt_intervals(intervals):
     return "\n".join(f"• {i}" for i in intervals)
 
-def to_dt(date_str: str, hhmm: str, base: datetime):
+def to_dt(date_str: str, hhmm: str):
     d, m, y = date_str.split(".")
     day = datetime(int("20" + y), int(m), int(d), tzinfo=TZ)
     h, mi = hhmm.split(":")
@@ -124,8 +132,8 @@ def check_alerts(date: str, intervals, state):
     for itv in intervals:
         try:
             start_s, end_s = itv.split("-")
-            start = to_dt(date, start_s, now)
-            end = to_dt(date, end_s, now)
+            start = to_dt(date, start_s)
+            end = to_dt(date, end_s)
             if end <= start:
                 end += timedelta(days=1)
         except ValueError:
@@ -141,7 +149,6 @@ def check_alerts(date: str, intervals, state):
                 msg = f"{emoji} Через ~{round(delta)} хв {verb} світло ({itv}, {date})"
                 send(msg)
                 notified.append(key)
-                print(f"[✓] Попередження: {msg}")
 
     today = now.strftime("%d.%m.%y")
     yesterday = (now - timedelta(days=1)).strftime("%d.%m.%y")
@@ -156,7 +163,6 @@ def main():
     for label, url in PAGES.items():
         result = fetch(url)
         if result is None:
-            print(f"[!] {label}: не вдалось отримати дані", file=sys.stderr)
             continue
 
         date, new = result
