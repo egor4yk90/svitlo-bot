@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """
 Стежить за графіком відключень на alerts.energy і шле зміни в Telegram.
+Додатково: попередження за ~5 хв до вимкнення/увімкнення світла.
 Запуск раз на N хвилин (cron / Планувальник Windows / GitHub Actions):
 python schedule_bot.py
 Потрібні змінні середовища:
 TG_TOKEN  - токен бота від @BotFather
 TG_CHAT   - ваш chat id (дізнатись у @userinfobot)
 Залежності:
-pip install requests beautifulsoup4
+pip install requests beautifulsoup4 tzdata
 """
 import json
 import os
 import re
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
@@ -32,6 +35,8 @@ HEADERS = {
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
 
+TZ = ZoneInfo("Europe/Kyiv")   # сайт показує київський час
+ALERT_WINDOW = 10              # хв: вікно спрацювання попередження (ціль ~5 хв)
 
 # --- Парсинг ----------------------------------------------------------------
 def parse_page(html: str):
@@ -54,14 +59,12 @@ def parse_page(html: str):
 
     return date, intervals
 
-
 def fetch(url: str):
     r = requests.get(url, headers=HEADERS, timeout=30)
     if r.status_code != 200:
         print(f"[!] {url}: HTTP {r.status_code}", file=sys.stderr)
         return None
     return parse_page(r.text)
-
 
 # --- Telegram ---------------------------------------------------------------
 def send(text: str):
@@ -74,7 +77,6 @@ def send(text: str):
         timeout=30,
     ).raise_for_status()
 
-
 # --- Логіка -----------------------------------------------------------------
 def total_hours(intervals):
     def mins(t):
@@ -82,11 +84,52 @@ def total_hours(intervals):
         return int(h) * 60 + int(m)
     return sum(mins(b) - mins(a) for a, b in (i.split("-") for i in intervals)) / 60
 
-
 def fmt_intervals(intervals):
     """Кожен інтервал — з нового рядка (з маркером •)."""
     return "\n".join(f"• {i}" for i in intervals)
 
+def to_dt(date_str: str, hhmm: str, base: datetime):
+    """Рядок '15.12.26' + '20:00' -> datetime у TZ. 24:00 = північ наступного дня."""
+    d, m, y = date_str.split(".")
+    day = datetime(int("20" + y), int(m), int(d), tzinfo=TZ)
+    h, mi = hhmm.split(":")
+    h = int(h)
+    if h == 24:                      # "24:00" — це кінець доби
+        return day + timedelta(days=1)
+    return day.replace(hour=h, minute=int(mi))
+
+def check_alerts(date: str, intervals, state):
+    """Надсилає попередження за ~5 хв до старту/кінця інтервалів (без дублів)."""
+    if date == "?" or not intervals:
+        return
+    now = datetime.now(TZ)
+    notified = state.setdefault("notified", [])
+
+    for itv in intervals:
+        try:
+            start_s, end_s = itv.split("-")
+            start = to_dt(date, start_s, now)
+            end = to_dt(date, end_s, now)
+            if end <= start:         # інтервал через північ (напр. 22:00-02:00)
+                end += timedelta(days=1)
+        except ValueError:
+            continue
+
+        for kind, moment, emoji, verb in (
+            ("start", start, "⚡", "вимкнуть"),
+            ("end",   end,   "💡", "увімкнуть"),
+        ):
+            delta = (moment - now).total_seconds() / 60
+            key = f"{date}|{itv}|{kind}"
+            if 0.5 < delta <= ALERT_WINDOW and key not in notified:
+                send(f"{emoji} Через ~{round(delta)} хв {verb} світло "
+                     f"({itv}, {date})")
+                notified.append(key)
+
+    # лишаємо в пам'яті попередження лише за сьогодні і вчора
+    today = now.strftime("%d.%m.%y")
+    yesterday = (now - timedelta(days=1)).strftime("%d.%m.%y")
+    state["notified"] = [k for k in notified if k.split("|")[0] in (today, yesterday)]
 
 def main():
     try:
@@ -123,11 +166,13 @@ def main():
             send("\n".join(lines))
 
         state[key] = new
+        check_alerts(date, new, state)   # <-- нове: попередження за ~5 хв
 
-    # лишаємо в стані лише останні 6 записів
-    state = dict(list(state.items())[-6:])
+    # лишаємо в стані лише останні 6 ДЕННИХ записів (notified не чіпаємо)
+    day_keys = [k for k in state if ":" in k]
+    for k in day_keys[:-6]:
+        del state[k]
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-
 
 if __name__ == "__main__":
     main()
