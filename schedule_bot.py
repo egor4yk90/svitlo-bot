@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -35,8 +36,8 @@ HEADERS = {
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
 
-TZ = ZoneInfo("Europe/Kyiv")   # сайт показує київський час
-ALERT_WINDOW = 10             # хв: вікно спрацювання попередження (ціль ~5 хв)
+TZ = ZoneInfo("Europe/Kyiv")
+ALERT_WINDOW = 10  # хв: вікно спрацювання попередження
 
 # --- Парсинг ----------------------------------------------------------------
 def parse_page(html: str):
@@ -44,9 +45,8 @@ def parse_page(html: str):
     soup = BeautifulSoup(html, "html.parser")
     summary = soup.select_one("bh-shutdown-summary section.shutdown-summary")
     if summary is None:
-        return None  # сторінка не завантажилась або графік ще не опублікований
+        return None
 
-    # Дата: "Сьогодні, 15.12.26" / "Завтра, 16.12.26"
     date_el = summary.select_one("header p")
     m = re.search(r"\d{2}\.\d{2}\.\d{2}", date_el.get_text() if date_el else "")
     date = m.group(0) if m else "?"
@@ -59,12 +59,29 @@ def parse_page(html: str):
 
     return date, intervals
 
-def fetch(url: str):
-    r = requests.get(url, headers=HEADERS, timeout=30)
-    if r.status_code != 200:
-        print(f"[!] {url}: HTTP {r.status_code}", file=sys.stderr)
-        return None
-    return parse_page(r.text)
+def fetch(url: str, retries: int = 3):
+    """Завантажує сторінку з повторними спробами при помилках з'єднання."""
+    for attempt in range(1, retries + 1):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=30)
+            if r.status_code != 200:
+                print(f"[!] {url}: HTTP {r.status_code}", file=sys.stderr)
+                return None
+            return parse_page(r.text)
+        except requests.exceptions.ConnectionError as e:
+            print(f"[!] Спроба {attempt}/{retries}: {e}", file=sys.stderr)
+            if attempt < retries:
+                time.sleep(5 * attempt)
+            else:
+                print(f"[✗] {url}: не вдалось завантажити після {retries} спроб", file=sys.stderr)
+                return None
+        except requests.exceptions.Timeout:
+            print(f"[!] Спроба {attempt}/{retries}: timeout", file=sys.stderr)
+            if attempt < retries:
+                time.sleep(5 * attempt)
+            else:
+                return None
+    return None
 
 # --- Telegram ---------------------------------------------------------------
 def send(text: str):
@@ -85,21 +102,18 @@ def total_hours(intervals):
     return sum(mins(b) - mins(a) for a, b in (i.split("-") for i in intervals)) / 60
 
 def fmt_intervals(intervals):
-    """Кожен інтервал — з нового рядка (з маркером •)."""
     return "\n".join(f"• {i}" for i in intervals)
 
 def to_dt(date_str: str, hhmm: str, base: datetime):
-    """Рядок '15.12.26' + '20:00' -> datetime у TZ. 24:00 = північ наступного дня."""
     d, m, y = date_str.split(".")
     day = datetime(int("20" + y), int(m), int(d), tzinfo=TZ)
     h, mi = hhmm.split(":")
     h = int(h)
-    if h == 24:                      # "24:00" — це кінець доби
+    if h == 24:
         return day + timedelta(days=1)
     return day.replace(hour=h, minute=int(mi))
 
 def check_alerts(date: str, intervals, state):
-    """Надсилає попередження за ~5 хв до старту/кінця інтервалів (без дублів)."""
     if date == "?" or not intervals:
         return
     now = datetime.now(TZ)
@@ -110,7 +124,7 @@ def check_alerts(date: str, intervals, state):
             start_s, end_s = itv.split("-")
             start = to_dt(date, start_s, now)
             end = to_dt(date, end_s, now)
-            if end <= start:         # інтервал через північ (напр. 22:00-02:00)
+            if end <= start:
                 end += timedelta(days=1)
         except ValueError:
             continue
@@ -126,7 +140,6 @@ def check_alerts(date: str, intervals, state):
                      f"({itv}, {date})")
                 notified.append(key)
 
-    # лишаємо в пам'яті попередження лише за сьогодні і вчора
     today = now.strftime("%d.%m.%y")
     yesterday = (now - timedelta(days=1)).strftime("%d.%m.%y")
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yesterday)]
@@ -140,14 +153,14 @@ def main():
     for label, url in PAGES.items():
         result = fetch(url)
         if result is None:
-            continue  # не перезаписуємо стан, якщо дані не отримали
+            continue
 
         date, new = result
         key = f"{label}:{date}"
         old = state.get(key)
 
         if old is None:
-            if new:  # перший раз бачимо цей день
+            if new:
                 send(
                     f"Черга 4.2, {label} ({date}):\n"
                     f"{fmt_intervals(new)}\n"
@@ -166,9 +179,8 @@ def main():
             send("\n".join(lines))
 
         state[key] = new
-        check_alerts(date, new, state)   # <-- нове: попередження за ~5 хв
+        check_alerts(date, new, state)
 
-    # лишаємо в стані лише останні 6 ДЕННИХ записів (notified не чіпаємо)
     day_keys = [k for k in state if ":" in k]
     for k in day_keys[:-6]:
         del state[k]
