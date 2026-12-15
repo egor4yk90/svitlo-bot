@@ -14,6 +14,7 @@ import os
 import re
 import sys
 from pathlib import Path
+
 import requests
 from bs4 import BeautifulSoup
 
@@ -30,6 +31,7 @@ HEADERS = {
 }
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
+
 
 # --- Парсинг ----------------------------------------------------------------
 def parse_page(html: str):
@@ -52,12 +54,14 @@ def parse_page(html: str):
 
     return date, intervals
 
+
 def fetch(url: str):
     r = requests.get(url, headers=HEADERS, timeout=30)
     if r.status_code != 200:
         print(f"[!] {url}: HTTP {r.status_code}", file=sys.stderr)
         return None
     return parse_page(r.text)
+
 
 # --- Telegram ---------------------------------------------------------------
 def send(text: str):
@@ -70,12 +74,19 @@ def send(text: str):
         timeout=30,
     ).raise_for_status()
 
+
 # --- Логіка -----------------------------------------------------------------
 def total_hours(intervals):
     def mins(t):
         h, m = t.split(":")
         return int(h) * 60 + int(m)
     return sum(mins(b) - mins(a) for a, b in (i.split("-") for i in intervals)) / 60
+
+
+def fmt_intervals(intervals):
+    """Кожен інтервал — з нового рядка (з маркером •)."""
+    return "\n".join(f"• {i}" for i in intervals)
+
 
 def main():
     try:
@@ -96,18 +107,18 @@ def main():
             if new:  # перший раз бачимо цей день
                 send(
                     f"Черга 4.2, {label} ({date}):\n"
-                    + ", ".join(new)
-                    + f"\nУсього: {total_hours(new):g} год без світла"
+                    f"{fmt_intervals(new)}\n"
+                    f"Усього: {total_hours(new):g} год без світла"
                 )
         elif old != new:
             added = [i for i in new if i not in old]
             removed = [i for i in old if i not in new]
             lines = [f"Графік 4.2 змінився, {label} ({date})"]
             if added:
-                lines.append("Додано: " + ", ".join(added))
+                lines.append("Додано:\n" + fmt_intervals(added))
             if removed:
-                lines.append("Прибрано: " + ", ".join(removed))
-            lines.append("Тепер: " + (", ".join(new) or "без відключень"))
+                lines.append("Прибрано:\n" + fmt_intervals(removed))
+            lines.append("Тепер:\n" + (fmt_intervals(new) if new else "без відключень"))
             lines.append(f"Усього: {total_hours(new):g} год")
             send("\n".join(lines))
 
@@ -117,8 +128,6 @@ def main():
     state = dict(list(state.items())[-6:])
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
-if __name__ == "__main__":
-    main()
 
 if __name__ == "__main__":
     main()
