@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from curl_cffi import requests          # <-- заміна requests на curl_cffi
+from curl_cffi import requests
 from bs4 import BeautifulSoup
 
 # --- Налаштування -----------------------------------------------------------
@@ -21,8 +21,7 @@ BASE = "https://alerts.energy/vinnytska-oblast/vinnytsiaoblenergo/4.2"
 PAGES = {"сьогодні": BASE, "завтра": BASE + "/zavtra"}
 STATE_FILE = Path(__file__).with_name("state.json")
 
-# Імітація Chrome на рівні TLS (обходить Cloudflare fingerprinting)
-IMPERSONATE = "chrome133"
+IMPERSONATE = "chrome131"  # <-- оновлено
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
@@ -54,9 +53,10 @@ def fetch(url: str, retries: int = 3):
         try:
             r = requests.get(
                 url,
-                impersonate=IMPERSONATE,   # <-- ключовий параметр
+                impersonate=IMPERSONATE,
                 timeout=30,
                 headers={"Accept-Language": "uk-UA,uk;q=0.9,en;q=0.7"},
+                http_version="1.1",  # <-- примусовий HTTP/1.1
             )
             if r.status_code != 200:
                 print(f"[!] {url}: HTTP {r.status_code}", file=sys.stderr)
