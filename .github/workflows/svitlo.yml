@@ -1,8 +1,5 @@
 name: svitlo
 on:
-  schedule:
-    - cron: "*/10 6-22 * * *"      # День (06:00-22:59): кожні 10 хв
-    - cron: "0 23,0,1,2,3,4,5 * * *"  # Ніч (23:00-05:00): раз на годину
   workflow_dispatch:
 permissions:
   contents: write
