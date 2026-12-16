@@ -24,7 +24,7 @@ TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")  # можна кілька ID через кому: "111,222,333"
 
 TZ = ZoneInfo("Europe/Kyiv")
-ALERT_WINDOW = 300  # хв: вікно попередження
+ALERT_WINDOW = 420  # хв: вікно попередження
 
 # --- Завантаження JSON ------------------------------------------------------
 def fetch_json(retries: int = 3):
