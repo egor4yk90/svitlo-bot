@@ -209,6 +209,15 @@ def main():
     today_str = now.strftime("%d.%m.%y")
     tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
 
+    # 🔧 ФІКС ОПІВНОЧІ: переносимо вчорашнє "завтра:сьогодні_дата" → "сьогодні:сьогодні_дата"
+    # Це прибирає дубль повідомлення о 00:00, коли дата щойно змінилась,
+    # але графік ще не оновився в джерелі.
+    carry_from = f"завтра:{today_str}"
+    carry_to = f"сьогодні:{today_str}"
+    if carry_from in state and carry_to not in state:
+        state[carry_to] = state.pop(carry_from)
+        print(f"[✓] Перенесено '{carry_from}' → '{carry_to}' (без дубля)")
+
     # Обробляємо сьогодні
     today_intervals = parse_schedule(data, today_ts)
     if today_intervals is not None:
