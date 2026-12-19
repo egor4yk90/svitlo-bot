@@ -13,12 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install deps
-        run: |
-          pip install requests tzdata playwright beautifulsoup4
-          playwright install --with-deps chromium
-      - name: Run bot
-        run: python schedule_bot.py
+      - run: pip install requests tzdata
+      - run: python schedule_bot.py
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
