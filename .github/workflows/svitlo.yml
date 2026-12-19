@@ -27,33 +27,4 @@ jobs:
             git commit -m "chore: update state.json"
             git pull --rebase origin main || true
             git push origin HEAD:main || echo "Push failed"
-          finame: svitlo
-on:
-  schedule:
-    - cron: "*/10 6-22 * * *"
-  workflow_dispatch:
-permissions:
-  contents: write
-jobs:
-  check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install requests tzdata
-      - run: python schedule_bot.py
-        env:
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          TG_CHAT: ${{ secrets.TG_CHAT }}
-      - name: Save state to repo
-        run: |
-          git config user.name "svitlo-bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add state.json
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update state.json"
-            git pull --rebase origin main || true
-            git push origin HEAD:main || echo "Push failed"
           fi
