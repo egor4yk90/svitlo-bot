@@ -2,9 +2,9 @@
 """
 Графік відключень для Вінниці (черга 4.2).
 Джерела (пріоритет):
-  1. Офіційний API disconnection.voe.com.ua/search.php (POST → JSON)
-  2. wattlo.poltorak.family (агрегатор)
-  3. vn-progr JSON (резерв)
+  1. Офіційний API disconnection.voe.com.ua/api/search.php
+  2. wattlo.poltorak.family
+  3. vn-progr JSON
 Залежності: pip install requests tzdata cloudscraper
 """
 import json
@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 # --- Налаштування -----------------------------------------------------------
-API_URL = "https://disconnection.voe.com.ua/search.php"
+API_URL = "https://disconnection.voe.com.ua/api/search.php"
 WATTLO_URL = "https://wattlo.poltorak.family/v1/regions/vinnytska-oblast.json"
 VNPROGR_URL = "https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data/Vinnytsiaoblenerho.json"
 
@@ -30,13 +30,22 @@ STATE_FILE = Path(__file__).with_name("state.json")
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
 
+# ⚠️ ЗАМІНІТЬ НА ВАШІ РЕАЛЬНІ ID (з DevTools після вибору адреси)
+ADDRESS_IDs = {
+    "city_id": "523955400",      # ID Вінниці
+    "street_id": "26428",         # ID вашої вулиці
+    "house_id": "595896",         # ID вашого будинку
+    "city_label": "м. Вінниця",
+    "street_label": "ваша вулиця",
+    "house_label": "ваш будинок",
+}
+
 TZ = ZoneInfo("Europe/Kyiv")
 ALERT_WINDOW = 10
 
 API_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     "Referer": "https://disconnection.voe.com.ua/",
-    "X-Requested-With": "XMLHttpRequest",
     "Accept": "application/json, text/javascript, */*; q=0.01",
 }
 
@@ -74,7 +83,6 @@ def rgb_to_outage(s: str) -> bool:
 
 # --- Джерело 1: офіційний API -----------------------------------------------
 def extract_cells(row):
-    """Витягує 24 значення з рядка (невідомої структури)."""
     if isinstance(row, list):
         start = 0
         if row and isinstance(row[0], str) and not re.match(r'^[012]$', row[0].strip()):
@@ -87,9 +95,6 @@ def extract_cells(row):
             if isinstance(v, list) and len(v) >= 24:
                 return v[:24]
         vals = [row.get(str(i)) for i in range(24)]
-        if any(v is not None for v in vals):
-            return vals
-        vals = [row.get(i) for i in range(24)]
         if any(v is not None for v in vals):
             return vals
     return None
@@ -108,7 +113,7 @@ def cell_is_off(val) -> bool:
         if v in ("0", "", "yes", "on", "light", "світло", "є", "none", "null"):
             return False
         if v in ("1", "2", "no", "off", "planned", "active", "yellow", "blue",
-                 "жовтий", "синій", "first", "second", "maybe", "mfirst", "msecond"):
+                 "жовтий", "синій", "first", "second", "maybe"):
             return True
     if isinstance(val, dict):
         st = str(val.get("status", "")).lower()
@@ -120,7 +125,6 @@ def cell_is_off(val) -> bool:
     return False
 
 def parse_official_api(data):
-    """Повертає dict {'ДД.ММ.РР': ['HH:MM-HH:MM', ...]} або None."""
     if not data or not data.get("tables"):
         return None
     table = data["tables"][0]
@@ -155,71 +159,106 @@ def parse_official_api(data):
     return result
 
 def fetch_official_api():
-    """Спробує кілька стратегій отримання даних з search.php."""
-    # Стратегія 1: session з GET спочатку (отримуємо cookie)
-    try:
-        s = requests.Session()
-        s.headers.update(API_HEADERS)
-        s.get("https://disconnection.voe.com.ua/", timeout=30)
-        print(f"[diag] session cookies: {list(s.cookies.keys())}", file=sys.stderr)
-    except Exception as e:
-        print(f"[diag] session GET failed: {e}", file=sys.stderr)
-        s = None
-
-    # Стратегія 2: cloudscraper
     try:
         import cloudscraper
         scraper = cloudscraper.create_scraper()
         scraper.headers.update(API_HEADERS)
         print("[diag] cloudscraper доступний", file=sys.stderr)
     except ImportError:
-        scraper = None
-        print("[diag] cloudscraper не встановлено", file=sys.stderr)
+        print("[!] cloudscraper не встановлено", file=sys.stderr)
+        return None
 
-    payloads = [
-        {"listnum": QUEUE},
-        {"queue": QUEUE},
-        {"type": "queue", "queue": QUEUE},
-        {"type": "address", "address": QUEUE},
-        {"search": QUEUE},
+    # 1. GET для CSRF та selected_elc
+    try:
+        r = scraper.get("https://disconnection.voe.com.ua/", timeout=30)
+        print(f"[diag] GET status={r.status_code}, len={len(r.text)}", file=sys.stderr)
+        
+        csrf_match = re.search(r'name="csrf"\s+value="([^"]+)"', r.text)
+        if not csrf_match:
+            csrf_match = re.search(r'csrf["\']?\s*[:=]\s*["\']([^"\']+)["\']', r.text)
+        csrf = csrf_match.group(1) if csrf_match else None
+        print(f"[diag] CSRF: {csrf}", file=sys.stderr)
+        
+        elc_match = re.search(r'name="selected_elc"\s+value="([^"]+)"', r.text)
+        if not elc_match:
+            elc_match = re.search(r'selected_elc["\']?\s*[:=]\s*["\']([^"\']+)["\']', r.text)
+        elc = elc_match.group(1) if elc_match else None
+        print(f"[diag] selected_elc: {elc}", file=sys.stderr)
+    except Exception as e:
+        print(f"[diag] GET error: {e}", file=sys.stderr)
+        return None
+
+    if not csrf:
+        print("[!] CSRF не знайдено", file=sys.stderr)
+        return None
+
+    # 2. Спроба 1: type=queue
+    queue_payloads = [
+        {"type": "queue", "value": QUEUE, "csrf": csrf},
+        {"type": "queue", "queue": QUEUE, "csrf": csrf},
     ]
+    if elc:
+        for p in queue_payloads:
+            p["selected_elc"] = elc
 
-    senders = []
-    if s:
-        senders.append(("session", s))
-    if scraper:
-        senders.append(("cloudscraper", scraper))
-    senders.append(("plain", requests))
-
-    for name, sess in senders:
-        for params in payloads:
-            for send_as in ("data", "json"):
+    for params in queue_payloads:
+        try:
+            r = scraper.post(API_URL, data=params, timeout=30)
+            print(f"[diag] POST queue → {r.status_code} | {r.text[:200]!r}", file=sys.stderr)
+            if r.status_code == 200:
                 try:
-                    kwargs = {"headers": API_HEADERS, "timeout": 30}
-                    kwargs[send_as] = params
-                    r = sess.post(API_URL, **kwargs)
-                    body = r.text[:400]
-                    print(f"[diag] {name}/{params}/{send_as} → {r.status_code} | {body[:150]!r}", file=sys.stderr)
-                    if r.status_code != 200:
-                        continue
-                    try:
-                        data = r.json()
-                    except ValueError:
-                        continue
+                    data = r.json()
                     if data.get("ok") and data.get("tables"):
                         table = data["tables"][0]
-                        if table.get("listnum") != QUEUE:
-                            continue
-                        print(f"[✓] API спрацював: {name} {params} as={send_as}", file=sys.stderr)
+                        if table.get("listnum") == QUEUE:
+                            print(f"[✓] API queue спрацював", file=sys.stderr)
+                            rows = table.get("rows", [])
+                            for i, row in enumerate(rows[:2]):
+                                preview = json.dumps(row, ensure_ascii=False)[:900]
+                                print(f"[diag] rows[{i}]: {preview}", file=sys.stderr)
+                            return parse_official_api(data)
+                except Exception as e:
+                    print(f"[diag] parse error: {e}", file=sys.stderr)
+        except Exception as e:
+            print(f"[diag] POST queue error: {e}", file=sys.stderr)
+
+    # 3. Спроба 2: type=address з ID
+    address_payload = {
+        "type": "address",
+        "value": ADDRESS_IDs["house_id"],
+        "city_id": ADDRESS_IDs["city_id"],
+        "street_id": ADDRESS_IDs["street_id"],
+        "house_id": ADDRESS_IDs["house_id"],
+        "city_label": ADDRESS_IDs["city_label"],
+        "street_label": ADDRESS_IDs["street_label"],
+        "house_label": ADDRESS_IDs["house_label"],
+        "csrf": csrf,
+    }
+    if elc:
+        address_payload["selected_elc"] = elc
+
+    try:
+        r = scraper.post(API_URL, data=address_payload, timeout=30)
+        print(f"[diag] POST address → {r.status_code} | {r.text[:200]!r}", file=sys.stderr)
+        if r.status_code == 200:
+            try:
+                data = r.json()
+                if data.get("ok") and data.get("tables"):
+                    table = data["tables"][0]
+                    if table.get("listnum") == QUEUE:
+                        print(f"[✓] API address спрацював", file=sys.stderr)
                         rows = table.get("rows", [])
-                        print(f"[diag] rows count={len(rows)}", file=sys.stderr)
                         for i, row in enumerate(rows[:2]):
                             preview = json.dumps(row, ensure_ascii=False)[:900]
-                            print(f"[diag] rows[{i}] type={type(row).__name__}: {preview}", file=sys.stderr)
+                            print(f"[diag] rows[{i}]: {preview}", file=sys.stderr)
                         return parse_official_api(data)
-                except Exception as e:
-                    print(f"[diag] {name}/{params}/{send_as} ERR: {e}", file=sys.stderr)
-                    continue
+                    else:
+                        print(f"[!] listnum={table.get('listnum')}, очікувалось {QUEUE}", file=sys.stderr)
+            except Exception as e:
+                print(f"[diag] parse error: {e}", file=sys.stderr)
+    except Exception as e:
+        print(f"[diag] POST address error: {e}", file=sys.stderr)
+
     return None
 
 # --- Джерело 2: wattlo ------------------------------------------------------
