@@ -2,16 +2,14 @@
 """
 Графік відключень для Вінниці (черга 4.2).
 Джерела (пріоритет):
-  1. Офіційний API disconnection.voe.com.ua/api/search.php
+  1. chaichuk/UA-power-outages-monitor (агрегатор, публічний JSON)
   2. wattlo.poltorak.family
-  3. vn-progr JSON
-Залежності: pip install requests tzdata cloudscraper
+  3. vn-progr JSON (резерв)
+Залежності: pip install requests tzdata
 """
 import json
 import os
-import re
 import sys
-import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -19,7 +17,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 # --- Налаштування -----------------------------------------------------------
-API_URL = "https://disconnection.voe.com.ua/api/search.php"
+CHAICHUK_URL = "https://raw.githubusercontent.com/chaichuk/UA-power-outages-monitor/main/artifacts/last-message.json"
 WATTLO_URL = "https://wattlo.poltorak.family/v1/regions/vinnytska-oblast.json"
 VNPROGR_URL = "https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data/Vinnytsiaoblenerho.json"
 
@@ -30,24 +28,8 @@ STATE_FILE = Path(__file__).with_name("state.json")
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
 
-# ⚠️ ЗАМІНІТЬ НА ВАШІ РЕАЛЬНІ ID (з DevTools після вибору адреси)
-ADDRESS_IDs = {
-    "city_id": "523955400",      # ID Вінниці
-    "street_id": "26428",         # ID вашої вулиці
-    "house_id": "595896",         # ID вашого будинку
-    "city_label": "м. Вінниця",
-    "street_label": "ваша вулиця",
-    "house_label": "ваш будинок",
-}
-
 TZ = ZoneInfo("Europe/Kyiv")
 ALERT_WINDOW = 10
-
-API_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-    "Referer": "https://disconnection.voe.com.ua/",
-    "Accept": "application/json, text/javascript, */*; q=0.01",
-}
 
 # --- Утиліти ----------------------------------------------------------------
 def day_start_ts(date_str: str) -> int:
@@ -74,192 +56,72 @@ def merge_intervals(intervals):
             merged.append((s, e))
     return [f"{s//60:02d}:{s%60:02d}-{e//60:02d}:{e%60:02d}" for s, e in merged]
 
-def rgb_to_outage(s: str) -> bool:
-    m = re.search(r"#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})", s.lower())
-    if not m:
-        return False
-    r, g, b = (int(x, 16) for x in m.groups())
-    return r > 150 and (r - b) > 50
-
-# --- Джерело 1: офіційний API -----------------------------------------------
-def extract_cells(row):
-    if isinstance(row, list):
-        start = 0
-        if row and isinstance(row[0], str) and not re.match(r'^[012]$', row[0].strip()):
-            start = 1
-        cells = row[start:start + 24]
-        return cells if len(cells) >= 24 else None
-    if isinstance(row, dict):
-        for key in ("cells", "values", "data", "hours", "slots", "list", "row", "items"):
-            v = row.get(key)
-            if isinstance(v, list) and len(v) >= 24:
-                return v[:24]
-        vals = [row.get(str(i)) for i in range(24)]
-        if any(v is not None for v in vals):
-            return vals
-    return None
-
-def cell_is_off(val) -> bool:
-    if val is None:
-        return False
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return val >= 1
-    if isinstance(val, str):
-        v = val.lower().strip()
-        if v.startswith("#") or v.startswith("rgb"):
-            return rgb_to_outage(v)
-        if v in ("0", "", "yes", "on", "light", "світло", "є", "none", "null"):
-            return False
-        if v in ("1", "2", "no", "off", "planned", "active", "yellow", "blue",
-                 "жовтий", "синій", "first", "second", "maybe"):
-            return True
-    if isinstance(val, dict):
-        st = str(val.get("status", "")).lower()
-        col = str(val.get("color", "")).lower()
-        if st in ("planned", "active", "off", "no", "1", "2"):
-            return True
-        if col and rgb_to_outage(col):
-            return True
-    return False
-
-def parse_official_api(data):
-    if not data or not data.get("tables"):
-        return None
-    table = data["tables"][0]
-    rows = table.get("rows", [])
-    if not rows:
+# --- Джерело 1: chaichuk агрегатор ------------------------------------------
+def fetch_chaichuk():
+    """Повертає dict {'ДД.ММ.РР': ['HH:MM-HH:MM', ...]} або None."""
+    try:
+        r = requests.get(CHAICHUK_URL, timeout=30)
+        if r.status_code != 200:
+            return None
+        data = r.json()
+    except Exception as e:
+        print(f"[!] chaichuk: {e}", file=sys.stderr)
         return None
 
-    now = datetime.now(TZ)
-    today_str = now.strftime("%d.%m.%y")
-    tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
+    # Знаходимо Вінницьку область
+    vinnytsia = None
+    for region in data.get("regions", []):
+        if "vinnyts" in region.get("cpu", "").lower() or "вінниц" in region.get("name_ua", "").lower():
+            vinnytsia = region
+            break
+
+    if not vinnytsia:
+        print("[!] Вінницька область не знайдена в chaichuk", file=sys.stderr)
+        return None
+
+    schedule = vinnytsia.get("schedule", {})
+    queue_data = schedule.get(QUEUE, {})
+
+    if not queue_data:
+        print(f"[!] Черга {QUEUE} не знайдена", file=sys.stderr)
+        return None
 
     result = {}
-    for idx, row in enumerate(rows[:2]):
-        date_str = today_str if idx == 0 else tomorrow_str
-        cells = extract_cells(row)
-        if not cells or len(cells) < 24:
-            print(f"[!] rows[{idx}] не містить 24 значень", file=sys.stderr)
-            continue
-        intervals, cur = [], None
-        for hour in range(24):
-            off = cell_is_off(cells[hour])
-            if off:
+    for date_iso, slots in queue_data.items():
+        # "2026-12-19" -> "19.12.26"
+        y, m, d = date_iso.split("-")
+        date_str = f"{d}.{m}.{y[2:]}"
+
+        intervals = []
+        cur = None
+        # Сортуємо слоти по часу
+        for time_str in sorted(slots.keys()):
+            h, mi = map(int, time_str.split(":"))
+            slot_idx = h * 2 + (mi // 30)  # 0..47
+            val = slots[time_str]
+
+            # 1 = світло є, 2 = відключення
+            if val == 2:
                 if cur is None:
-                    cur = hour
+                    cur = slot_idx
             else:
                 if cur is not None:
-                    intervals.append(f"{cur:02d}:00-{hour:02d}:00")
+                    start_h = cur // 2
+                    start_m = (cur % 2) * 30
+                    end_h = slot_idx // 2
+                    end_m = (slot_idx % 2) * 30
+                    intervals.append(f"{start_h:02d}:{start_m:02d}-{end_h:02d}:{end_m:02d}")
                     cur = None
+
         if cur is not None:
-            intervals.append(f"{cur:02d}:00-24:00")
+            start_h = cur // 2
+            start_m = (cur % 2) * 30
+            intervals.append(f"{start_h:02d}:{start_m:02d}-24:00")
+
         result[date_str] = merge_intervals(intervals)
+
+    print(f"[✓] chaichuk: дати={list(result.keys())}", file=sys.stderr)
     return result
-
-def fetch_official_api():
-    try:
-        import cloudscraper
-        scraper = cloudscraper.create_scraper()
-        scraper.headers.update(API_HEADERS)
-        print("[diag] cloudscraper доступний", file=sys.stderr)
-    except ImportError:
-        print("[!] cloudscraper не встановлено", file=sys.stderr)
-        return None
-
-    # 1. GET для CSRF та selected_elc
-    try:
-        r = scraper.get("https://disconnection.voe.com.ua/", timeout=30)
-        print(f"[diag] GET status={r.status_code}, len={len(r.text)}", file=sys.stderr)
-        
-        csrf_match = re.search(r'name="csrf"\s+value="([^"]+)"', r.text)
-        if not csrf_match:
-            csrf_match = re.search(r'csrf["\']?\s*[:=]\s*["\']([^"\']+)["\']', r.text)
-        csrf = csrf_match.group(1) if csrf_match else None
-        print(f"[diag] CSRF: {csrf}", file=sys.stderr)
-        
-        elc_match = re.search(r'name="selected_elc"\s+value="([^"]+)"', r.text)
-        if not elc_match:
-            elc_match = re.search(r'selected_elc["\']?\s*[:=]\s*["\']([^"\']+)["\']', r.text)
-        elc = elc_match.group(1) if elc_match else None
-        print(f"[diag] selected_elc: {elc}", file=sys.stderr)
-    except Exception as e:
-        print(f"[diag] GET error: {e}", file=sys.stderr)
-        return None
-
-    if not csrf:
-        print("[!] CSRF не знайдено", file=sys.stderr)
-        return None
-
-    # 2. Спроба 1: type=queue
-    queue_payloads = [
-        {"type": "queue", "value": QUEUE, "csrf": csrf},
-        {"type": "queue", "queue": QUEUE, "csrf": csrf},
-    ]
-    if elc:
-        for p in queue_payloads:
-            p["selected_elc"] = elc
-
-    for params in queue_payloads:
-        try:
-            r = scraper.post(API_URL, data=params, timeout=30)
-            print(f"[diag] POST queue → {r.status_code} | {r.text[:200]!r}", file=sys.stderr)
-            if r.status_code == 200:
-                try:
-                    data = r.json()
-                    if data.get("ok") and data.get("tables"):
-                        table = data["tables"][0]
-                        if table.get("listnum") == QUEUE:
-                            print(f"[✓] API queue спрацював", file=sys.stderr)
-                            rows = table.get("rows", [])
-                            for i, row in enumerate(rows[:2]):
-                                preview = json.dumps(row, ensure_ascii=False)[:900]
-                                print(f"[diag] rows[{i}]: {preview}", file=sys.stderr)
-                            return parse_official_api(data)
-                except Exception as e:
-                    print(f"[diag] parse error: {e}", file=sys.stderr)
-        except Exception as e:
-            print(f"[diag] POST queue error: {e}", file=sys.stderr)
-
-    # 3. Спроба 2: type=address з ID
-    address_payload = {
-        "type": "address",
-        "value": ADDRESS_IDs["house_id"],
-        "city_id": ADDRESS_IDs["city_id"],
-        "street_id": ADDRESS_IDs["street_id"],
-        "house_id": ADDRESS_IDs["house_id"],
-        "city_label": ADDRESS_IDs["city_label"],
-        "street_label": ADDRESS_IDs["street_label"],
-        "house_label": ADDRESS_IDs["house_label"],
-        "csrf": csrf,
-    }
-    if elc:
-        address_payload["selected_elc"] = elc
-
-    try:
-        r = scraper.post(API_URL, data=address_payload, timeout=30)
-        print(f"[diag] POST address → {r.status_code} | {r.text[:200]!r}", file=sys.stderr)
-        if r.status_code == 200:
-            try:
-                data = r.json()
-                if data.get("ok") and data.get("tables"):
-                    table = data["tables"][0]
-                    if table.get("listnum") == QUEUE:
-                        print(f"[✓] API address спрацював", file=sys.stderr)
-                        rows = table.get("rows", [])
-                        for i, row in enumerate(rows[:2]):
-                            preview = json.dumps(row, ensure_ascii=False)[:900]
-                            print(f"[diag] rows[{i}]: {preview}", file=sys.stderr)
-                        return parse_official_api(data)
-                    else:
-                        print(f"[!] listnum={table.get('listnum')}, очікувалось {QUEUE}", file=sys.stderr)
-            except Exception as e:
-                print(f"[diag] parse error: {e}", file=sys.stderr)
-    except Exception as e:
-        print(f"[diag] POST address error: {e}", file=sys.stderr)
-
-    return None
 
 # --- Джерело 2: wattlo ------------------------------------------------------
 def fetch_wattlo():
@@ -392,19 +254,19 @@ def collect():
     today_str = now.strftime("%d.%m.%y")
     tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
 
-    off = fetch_official_api()
-    if off and (today_str in off or tomorrow_str in off):
-        ti = off.get(today_str)
-        to = off.get(tomorrow_str)
-        if ti is not None or to is not None:
-            print("[✓] Джерело: офіційний API", file=sys.stderr)
-            return ti, to, "official"
+    # 1) chaichuk агрегатор
+    ch = fetch_chaichuk()
+    if ch and (today_str in ch or tomorrow_str in ch):
+        print("[✓] Джерело: chaichuk агрегатор", file=sys.stderr)
+        return ch.get(today_str), ch.get(tomorrow_str), "chaichuk"
 
+    # 2) wattlo
     w = fetch_wattlo()
     if w and (today_str in w or tomorrow_str in w):
         print("[✓] Джерело: wattlo", file=sys.stderr)
         return w.get(today_str), w.get(tomorrow_str), "wattlo"
 
+    # 3) vn-progr
     vp = fetch_vnprogr()
     if vp:
         ts = day_start_ts(today_str)
