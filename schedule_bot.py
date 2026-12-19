@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 Графік відключень для Вінниці (черга 4.2).
-Два джерела:
-  1. Офіційний сайт disconnection.voe.com.ua (Playwright) — точний, основне
-  2. JSON vn-progr (GitHub raw) — резерв, може відставати
-Залежності: pip install requests tzdata playwright beautifulsoup4
-Після встановлення: playwright install --with-deps chromium
+Джерела (пріоритет):
+  1. Офіційний API disconnection.voe.com.ua/search.php (POST → JSON)
+  2. wattlo.poltorak.family (агрегатор)
+  3. vn-progr JSON (резерв)
+Залежності: pip install requests tzdata
 """
 import json
 import os
@@ -19,10 +19,11 @@ from zoneinfo import ZoneInfo
 import requests
 
 # --- Налаштування -----------------------------------------------------------
+API_URL = "https://disconnection.voe.com.ua/search.php"
 WATTLO_URL = "https://wattlo.poltorak.family/v1/regions/vinnytska-oblast.json"
 VNPROGR_URL = "https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data/Vinnytsiaoblenerho.json"
-OFFICIAL_URL = "https://disconnection.voe.com.ua/"
-QUEUE = "4.2"          # формат wattlo
+
+QUEUE = "4.2"          # формат API/wattlo
 VNPROGR_QUEUE = "GPV4.2"  # формат vn-progr
 STATE_FILE = Path(__file__).with_name("state.json")
 
@@ -57,104 +58,151 @@ def merge_intervals(intervals):
             merged.append((s, e))
     return [f"{s//60:02d}:{s%60:02d}-{e//60:02d}:{e%60:02d}" for s, e in merged]
 
-def rgb_to_outage(rgb_str: str) -> bool:
+# --- Джерело 1: офіційний API -----------------------------------------------
+API_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "Referer": "https://disconnection.voe.com.ua/",
+    "X-Requested-With": "XMLHttpRequest",
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+}
+
+def fetch_official_api():
     """
-    Визначає чи колір = відключення (жовтий/помаранчевий/червоний).
-    rgb(r, g, b): відключення якщо r>150 і (r-b)>50.
-    Білий/сірий: r≈g≈b → r-b≈0 → не відключення.
+    POST на search.php. Спробує кілька варіантів параметрів.
+    Виводить у stderr повну структуру rows[] для діагностики.
+    Повертає dict {"ДД.ММ.РР": ["HH:MM-HH:MM", ...]} або None.
     """
-    m = re.search(r"rgba?\((\d+),\s*(\d+),\s*(\d+)", rgb_str)
+    variants = [
+        {"listnum": QUEUE},
+        {"queue": QUEUE},
+        {"type": "queue", "queue": QUEUE},
+        {"type": "address", "address": QUEUE},
+        {"search": QUEUE},
+        {"q": QUEUE},
+        {"value": QUEUE},
+    ]
+
+    for params in variants:
+        for send_as in ("data", "json"):
+            try:
+                kwargs = {"headers": API_HEADERS, "timeout": 30}
+                kwargs[send_as] = params
+                r = requests.post(API_URL, **kwargs)
+                if r.status_code != 200:
+                    continue
+                try:
+                    data = r.json()
+                except ValueError:
+                    print(f"[!] {params}/{send_as}: HTML (Cloudflare?)", file=sys.stderr)
+                    continue
+                if data.get("ok") and data.get("tables"):
+                    table = data["tables"][0]
+                    if table.get("listnum") != QUEUE:
+                        continue
+                    print(f"[✓] API спрацював: params={params} as={send_as}", file=sys.stderr)
+                    # Діагностика структури
+                    print(f"[diag] keys={list(table.keys())}", file=sys.stderr)
+                    print(f"[diag] header={table.get('header')}", file=sys.stderr)
+                    rows = table.get("rows", [])
+                    print(f"[diag] rows count={len(rows)}", file=sys.stderr)
+                    for i, row in enumerate(rows[:2]):
+                        preview = json.dumps(row, ensure_ascii=False)[:900]
+                        print(f"[diag] rows[{i}] type={type(row).__name__}: {preview}", file=sys.stderr)
+                    return parse_official_api(data)
+            except Exception as e:
+                print(f"[!] {params}/{send_as}: {e}", file=sys.stderr)
+                continue
+    return None
+
+def extract_cells(row):
+    """Витягує масив з 24 значень з рядка (невідомої структури)."""
+    if isinstance(row, list):
+        # Можливо перший елемент — назва ("Сьогодні"), далі 24 значення
+        if len(row) >= 25:
+            return row[1:25]
+        if len(row) >= 24:
+            return row[:24]
+        return row
+    if isinstance(row, dict):
+        for key in ("cells", "values", "data", "hours", "slots", "list", "row", "items"):
+            v = row.get(key)
+            if isinstance(v, list) and len(v) >= 24:
+                return v[:24]
+        # Якщо dict з ключами "0".."23"
+        vals = [row.get(str(i)) or row.get(i) for i in range(24)]
+        if any(v is not None for v in vals):
+            return vals
+    return None
+
+def cell_is_off(val):
+    """Чи означає значення 'світла немає' (заплановано або активно)."""
+    if val is None:
+        return False
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val >= 1
+    if isinstance(val, str):
+        v = val.lower().strip()
+        if v in ("0", "", "yes", "on", "light", "світло", "є", "none", "null"):
+            return False
+        if v in ("1", "2", "no", "off", "planned", "active", "yellow", "blue",
+                 "жовтий", "синій", "first", "second", "maybe"):
+            return True
+    if isinstance(val, dict):
+        # Можливо {"status": "planned"} або {"color": "#f0ad4e"}
+        st = str(val.get("status", "")).lower()
+        col = str(val.get("color", "")).lower()
+        if st in ("planned", "active", "off", "no", "1", "2"):
+            return True
+        if col and rgb_to_outage(col):
+            return True
+    return False
+
+def rgb_to_outage(s: str) -> bool:
+    m = re.search(r"#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})", s.lower())
     if not m:
         return False
-    r, g, b = map(int, m.groups())
+    r, g, b = (int(x, 16) for x in m.groups())
     return r > 150 and (r - b) > 50
 
-# --- Джерело 1: офіційний сайт через Playwright -----------------------------
-def fetch_official_schedule():
-    """
-    Повертає dict: {"19.12": ["22:00-24:00"], ...} або None.
-    """
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        print("[!] Playwright не встановлено", file=sys.stderr)
+def parse_official_api(data):
+    """Повертає dict {'ДД.ММ.РР': ['HH:MM-HH:MM', ...]} або None."""
+    if not data or not data.get("tables"):
+        return None
+    table = data["tables"][0]
+    rows = table.get("rows", [])
+    if not rows:
         return None
 
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-            page = browser.new_page()
-            page.goto(OFFICIAL_URL, wait_until="domcontentloaded", timeout=45000)
-            # SPA рендерить асинхронно — чекаємо
-            page.wait_for_timeout(6000)
+    now = datetime.now(TZ)
+    today_str = now.strftime("%d.%m.%y")
+    tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
 
-            # Діагностика: що взагалі на сторінці
-            has_table = page.locator("table").count()
-            th_count = page.locator("th").count()
-            print(f"[diag] table={has_table}, th={th_count}, title='{page.title()}'", file=sys.stderr)
-
-            # Збираємо заголовки-дати (шукємо текст типу "19.12" у th/селекторах)
-            header_texts = page.eval_on_selector_all(
-                "th, [class*='header'] [class*='day'], [class*='date']",
-                "els => els.map(e => e.innerText.trim()).filter(t => t)"
-            )
-            dates = []
-            for t in header_texts:
-                mm = re.search(r"(\d{1,2})\.(\d{1,2})", t)
-                if mm:
-                    dates.append(f"{int(mm.group(1)):02d}.{int(mm.group(2)):02d}")
-            dates = list(dict.fromkeys(dates))  # унікальні, з порядком
-            print(f"[diag] dates={dates}", file=sys.stderr)
-
-            # Збираємо всі комірки-клітинки з їхнім реальним фоном
-            cells = page.evaluate("""
-                () => {
-                    const out = [];
-                    const tds = document.querySelectorAll('td');
-                    for (const td of tds) {
-                        const bg = getComputedStyle(td).backgroundColor;
-                        out.push({text: td.innerText.trim(), bg});
-                    }
-                    return out;
-                }
-            """)
-            # Унікальні кольори для діагностики
-            uniq = sorted({c["bg"] for c in cells})
-            print(f"[diag] cells={len(cells)}, colors={uniq}", file=sys.stderr)
-
-            browser.close()
-    except Exception as e:
-        print(f"[!] Playwright помилка: {e}", file=sys.stderr)
-        return None
-
-    if not cells or not dates:
-        return None
-
-    # Кожні len(dates) комірок = один часовий рядок (24 рядки по N колонок)
-    n = len(dates)
-    if len(cells) % n != 0:
-        print(f"[diag] комірок {len(cells)} не ділиться на {n} дат", file=sys.stderr)
-        return None
-
-    rows = len(cells) // n
-    result = {d: [] for d in dates}
-    for row in range(rows):
-        sh = row  # рядок 0 = слот 00-01 ... рядок 23 = 23-24
-        if sh >= 24:
-            break
-        interval = f"{sh:02d}:00-{sh+1:02d}:00"
-        for col in range(n):
-            cell = cells[row * n + col]
-            if rgb_to_outage(cell["bg"]):
-                result[dates[col]].append(interval)
-
-    for d in result:
-        result[d] = merge_intervals(result[d])
+    result = {}
+    for idx, row in enumerate(rows[:2]):
+        date_str = today_str if idx == 0 else tomorrow_str
+        cells = extract_cells(row)
+        if not cells or len(cells) < 24:
+            print(f"[!] rows[{idx}] не містить 24 значень", file=sys.stderr)
+            continue
+        intervals, cur = [], None
+        for hour in range(24):
+            off = cell_is_off(cells[hour])
+            if off:
+                if cur is None:
+                    cur = hour
+            else:
+                if cur is not None:
+                    intervals.append(f"{cur:02d}:00-{hour:02d}:00")
+                    cur = None
+        if cur is not None:
+            intervals.append(f"{cur:02d}:00-24:00")
+        result[date_str] = merge_intervals(intervals)
     return result
 
-# --- Джерело 2: wattlo (агрегатор, формат 48 символів) ----------------------
+# --- Джерело 2: wattlo ------------------------------------------------------
 def fetch_wattlo():
-    """Повертає dict {"19.12": [...], "20.12": [...]} або None."""
     try:
         r = requests.get(WATTLO_URL, timeout=30)
         if r.status_code != 200:
@@ -168,17 +216,21 @@ def fetch_wattlo():
         bits = queues.get(QUEUE)
         if not bits:
             continue
-        short = date_iso[8:10] + "." + date_iso[5:7]  # "2026-12-19" -> "19.12"
+        short = date_iso[8:10] + "." + date_iso[5:7]
+        full_date = date_iso[8:10] + "." + date_iso[5:7] + "." + date_iso[2:4]
         intervals = []
         for i, ch in enumerate(bits):
-            if ch == "1":  # світла немає
+            if ch == "1":
                 sh = i // 2
                 sm = (i % 2) * 30
-                intervals.append(f"{sh:02d}:{sm:02d}-{sh:02d}:{(sm+30)%60:02d}" if sm else f"{sh:02d}:00-{sh+1:02d}:00")
-        out[short] = merge_intervals(intervals)
+                if sm == 0:
+                    intervals.append(f"{sh:02d}:00-{sh+1:02d}:00")
+                else:
+                    intervals.append(f"{sh:02d}:30-{sh+1:02d}:00")
+        out[full_date] = merge_intervals(intervals)
     return out
 
-# --- Джерело 3: vn-progr JSON (резерв) --------------------------------------
+# --- Джерело 3: vn-progr ----------------------------------------------------
 def fetch_vnprogr():
     try:
         r = requests.get(VNPROGR_URL, timeout=30)
@@ -264,29 +316,31 @@ def check_alerts(date_str, intervals, state, timestamp):
     today = now.strftime("%d.%m.%y"); yest = (now-timedelta(days=1)).strftime("%d.%m.%y")
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yest)]
 
-# --- Злиття джерел: офіційний > wattlo > vn-progr ---------------------------
+# --- Злиття джерел ----------------------------------------------------------
 def collect():
-    """Повертає (today_intervals, tomorrow_intervals, source_name)."""
     now = datetime.now(TZ)
-    today_short = now.strftime("%d.%m")
-    tomorrow_short = (now + timedelta(days=1)).strftime("%d.%m")
+    today_str = now.strftime("%d.%m.%y")
+    tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
 
-    # 1) Офіційний сайт
-    off = fetch_official_schedule()
-    if off and (off.get(today_short) is not None):
-        print(f"[✓] Джерело: офіційний сайт", file=sys.stderr)
-        return off.get(today_short), off.get(tomorrow_short), "official"
+    # 1) Офіційний API
+    off = fetch_official_api()
+    if off and (today_str in off or tomorrow_str in off):
+        ti = off.get(today_str)
+        to = off.get(tomorrow_str)
+        if ti is not None or to is not None:
+            print(f"[✓] Джерело: офіційний API", file=sys.stderr)
+            return ti, to, "official"
 
     # 2) wattlo
     w = fetch_wattlo()
-    if w and (w.get(today_short) is not None):
+    if w and (today_str in w or tomorrow_str in w):
         print(f"[✓] Джерело: wattlo", file=sys.stderr)
-        return w.get(today_short), w.get(tomorrow_short), "wattlo"
+        return w.get(today_str), w.get(tomorrow_str), "wattlo"
 
     # 3) vn-progr
     vp = fetch_vnprogr()
     if vp:
-        ts = int((datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0) - datetime(1970,1,1,tzinfo=TZ)).total_seconds())
+        ts = day_start_ts(today_str)
         ti = parse_vnprogr(vp, ts)
         to = parse_vnprogr(vp, ts + 86400)
         print(f"[✓] Джерело: vn-progr (резерв)", file=sys.stderr)
@@ -300,7 +354,6 @@ def process_day(label, date_str, new_intervals, state):
     old = state.get(key)
     if new_intervals is None:
         return
-    # Захист від спаму: раптовий перехід непорожній→порожній = збій джерела
     if not new_intervals and old:
         print(f"[!] {label}: графік став порожнім — ігноруємо", file=sys.stderr)
         return
@@ -333,7 +386,6 @@ def main():
         print("[!] Жодне джерело не дало даних", file=sys.stderr)
         return
 
-    # Фікс опівночі
     cf, ct = f"завтра:{today_str}", f"сьогодні:{today_str}"
     if cf in state and ct not in state:
         state[ct] = state.pop(cf)
