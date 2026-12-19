@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests tzdata
+      - run: pip install requests tzdata cloudscraper
       - run: python schedule_bot.py
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
