@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Графік відключень для Вінниці (черга 4.2).
-Джерела (пріоритет):
-  1. chaichuk/UA-power-outages-monitor (агрегатор, публічний JSON)
+Джерела (пріоритет для кожного дня окремо):
+  1. chaichuk/UA-power-outages-monitor (агрегатор)
   2. wattlo.poltorak.family
   3. vn-progr JSON (резерв)
 Залежності: pip install requests tzdata
@@ -68,7 +68,6 @@ def fetch_chaichuk():
         print(f"[!] chaichuk: {e}", file=sys.stderr)
         return None
 
-    # Знаходимо Вінницьку область
     vinnytsia = None
     for region in data.get("regions", []):
         if "vinnyts" in region.get("cpu", "").lower() or "вінниц" in region.get("name_ua", "").lower():
@@ -81,26 +80,21 @@ def fetch_chaichuk():
 
     schedule = vinnytsia.get("schedule", {})
     queue_data = schedule.get(QUEUE, {})
-
     if not queue_data:
-        print(f"[!] Черга {QUEUE} не знайдена", file=sys.stderr)
         return None
 
     result = {}
     for date_iso, slots in queue_data.items():
-        # "2026-12-19" -> "19.12.26"
         y, m, d = date_iso.split("-")
         date_str = f"{d}.{m}.{y[2:]}"
 
         intervals = []
         cur = None
-        # Сортуємо слоти по часу
         for time_str in sorted(slots.keys()):
             h, mi = map(int, time_str.split(":"))
-            slot_idx = h * 2 + (mi // 30)  # 0..47
+            slot_idx = h * 2 + (mi // 30)
             val = slots[time_str]
 
-            # 1 = світло є, 2 = відключення
             if val == 2:
                 if cur is None:
                     cur = slot_idx
@@ -120,7 +114,6 @@ def fetch_chaichuk():
 
         result[date_str] = merge_intervals(intervals)
 
-    print(f"[✓] chaichuk: дати={list(result.keys())}", file=sys.stderr)
     return result
 
 # --- Джерело 2: wattlo ------------------------------------------------------
@@ -248,40 +241,70 @@ def check_alerts(date_str, intervals, state, timestamp):
     yest = (now - timedelta(days=1)).strftime("%d.%m.%y")
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yest)]
 
-# --- Злиття джерел ----------------------------------------------------------
+# --- НОВА ЛОГІКА: для кожного дня окремо шукає джерело ---------------------
+def get_day_data(date_str, sources_cache):
+    """
+    Для конкретного дня шукає дані по черзі в джерелах.
+    sources_cache — dict {'chaichuk': {...}, 'wattlo': {...}, 'vnprogr': {...}}
+    Повертає (intervals, source_name) або (None, None).
+    """
+    for source_name, data in sources_cache.items():
+        if data is None:
+            continue
+        if date_str in data:
+            intervals = data[date_str]
+            # Якщо список порожній — вважаємо "немає даних", пробуємо далі
+            if intervals is not None:
+                print(f"[✓] {date_str}: взято з {source_name} → {intervals}", file=sys.stderr)
+                return intervals, source_name
+            # Якщо intervals == None (як у vnprogr коли немає даних на день) — продовжуємо
+    return None, None
+
 def collect():
     now = datetime.now(TZ)
     today_str = now.strftime("%d.%m.%y")
     tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
 
-    # 1) chaichuk агрегатор
-    ch = fetch_chaichuk()
-    if ch and (today_str in ch or tomorrow_str in ch):
-        print("[✓] Джерело: chaichuk агрегатор", file=sys.stderr)
-        return ch.get(today_str), ch.get(tomorrow_str), "chaichuk"
+    # Завантажуємо всі джерела ОДИН раз (кеш)
+    sources_cache = {}
 
-    # 2) wattlo
-    w = fetch_wattlo()
-    if w and (today_str in w or tomorrow_str in w):
-        print("[✓] Джерело: wattlo", file=sys.stderr)
-        return w.get(today_str), w.get(tomorrow_str), "wattlo"
+    print("[*] Завантажую chaichuk...", file=sys.stderr)
+    sources_cache["chaichuk"] = fetch_chaichuk()
+    if sources_cache["chaichuk"]:
+        print(f"[diag] chaichuk дати: {list(sources_cache['chaichuk'].keys())}", file=sys.stderr)
 
-    # 3) vn-progr
+    print("[*] Завантажую wattlo...", file=sys.stderr)
+    sources_cache["wattlo"] = fetch_wattlo()
+    if sources_cache["wattlo"]:
+        print(f"[diag] wattlo дати: {list(sources_cache['wattlo'].keys())}", file=sys.stderr)
+
+    print("[*] Завантажую vn-progr...", file=sys.stderr)
     vp = fetch_vnprogr()
     if vp:
         ts = day_start_ts(today_str)
         ti = parse_vnprogr(vp, ts)
         to = parse_vnprogr(vp, ts + 86400)
-        print("[✓] Джерело: vn-progr (резерв)", file=sys.stderr)
-        return ti, to, "vnprogr"
+        sources_cache["vnprogr"] = {today_str: ti, tomorrow_str: to}
+        print(f"[diag] vnprogr: сьогодні={ti}, завтра={to}", file=sys.stderr)
+    else:
+        sources_cache["vnprogr"] = None
 
-    return None, None, None
+    # Для кожного дня окремо шукаємо джерело
+    today_intervals, today_src = get_day_data(today_str, sources_cache)
+    tomorrow_intervals, tomorrow_src = get_day_data(tomorrow_str, sources_cache)
+
+    # Визначаємо головне джерело (перше яке дало хоч щось)
+    src = today_src or tomorrow_src or "none"
+    print(f"[✓] Джерело: {src}", file=sys.stderr)
+
+    return today_intervals, tomorrow_intervals, src
 
 # --- Основна логіка ---------------------------------------------------------
 def process_day(label, date_str, new_intervals, state):
     key = f"{label}:{date_str}"
     old = state.get(key)
     if new_intervals is None:
+        print(f"[!] {label} ({date_str}): даних немає в жодному джерелі", file=sys.stderr)
         return
     if not new_intervals and old:
         print(f"[!] {label}: графік став порожнім — ігноруємо", file=sys.stderr)
@@ -313,10 +336,11 @@ def main():
     tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
 
     ti, to, src = collect()
-    if src is None:
+    if src == "none":
         print("[!] Жодне джерело не дало даних", file=sys.stderr)
         return
 
+    # Фікс опівночі
     cf, ct = f"завтра:{today_str}", f"сьогодні:{today_str}"
     if cf in state and ct not in state:
         state[ct] = state.pop(cf)
