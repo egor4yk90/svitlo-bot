@@ -58,7 +58,6 @@ def merge_intervals(intervals):
 
 # --- Джерело 1: chaichuk агрегатор ------------------------------------------
 def fetch_chaichuk():
-    """Повертає dict {'ДД.ММ.РР': ['HH:MM-HH:MM', ...]} або None."""
     try:
         r = requests.get(CHAICHUK_URL, timeout=30)
         if r.status_code != 200:
@@ -245,8 +244,7 @@ def check_alerts(date_str, intervals, state, timestamp):
 def get_day_data(date_str, sources_cache):
     """
     Для конкретного дня шукає дані по черзі в джерелах.
-    sources_cache — dict {'chaichuk': {...}, 'wattlo': {...}, 'vnprogr': {...}}
-    Повертає (intervals, source_name) або (None, None).
+    Пропускає порожні списки [] (бо це може бути помилка джерела).
     """
     for source_name, data in sources_cache.items():
         if data is None:
@@ -254,10 +252,11 @@ def get_day_data(date_str, sources_cache):
         if date_str in data:
             intervals = data[date_str]
             # Якщо список порожній — вважаємо "немає даних", пробуємо далі
-            if intervals is not None:
+            if intervals is not None and len(intervals) > 0:
                 print(f"[✓] {date_str}: взято з {source_name} → {intervals}", file=sys.stderr)
                 return intervals, source_name
-            # Якщо intervals == None (як у vnprogr коли немає даних на день) — продовжуємо
+            else:
+                print(f"[!] {date_str}: {source_name} повернув порожній список, пробуємо далі", file=sys.stderr)
     return None, None
 
 def collect():
