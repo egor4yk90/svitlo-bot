@@ -2,9 +2,10 @@
 """
 Графік відключень для Вінниці (черга 4.2).
 Джерела (пріоритет для кожного дня окремо):
-  1. chaichuk/UA-power-outages-monitor (агрегатор)
-  2. wattlo.poltorak.family
-  3. vn-progr JSON (резерв)
+  1. kolybude.com API (запланований графік, точний)
+  2. chaichuk/UA-power-outages-monitor (фактичний стан)
+  3. wattlo.poltorak.family (фактичний стан)
+  4. vn-progr JSON (фактичний стан)
 Залежності: pip install requests tzdata
 """
 import json
@@ -17,6 +18,11 @@ from zoneinfo import ZoneInfo
 import requests
 
 # --- Налаштування -----------------------------------------------------------
+KOLYBUDE_TOKEN_URL = "https://kolybude.com/api/partners/oauth2/token"
+KOLYBUDE_SCHEDULE_URL = "https://kolybude.com/api/partners/v1/schedules/vinnytsia"
+KOLYBUDE_QUEUE = "4.2"
+KOLYBUDE_REGION = "vinnytsia"
+
 CHAICHUK_URL = "https://raw.githubusercontent.com/chaichuk/UA-power-outages-monitor/main/artifacts/last-message.json"
 WATTLO_URL = "https://wattlo.poltorak.family/v1/regions/vinnytska-oblast.json"
 VNPROGR_URL = "https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data/Vinnytsiaoblenerho.json"
@@ -27,6 +33,8 @@ STATE_FILE = Path(__file__).with_name("state.json")
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
+KOLYBUDE_CLIENT_ID = os.environ.get("KOLYBUDE_CLIENT_ID", "")
+KOLYBUDE_CLIENT_SECRET = os.environ.get("KOLYBUDE_CLIENT_SECRET", "")
 
 TZ = ZoneInfo("Europe/Kyiv")
 ALERT_WINDOW = 10
@@ -56,7 +64,82 @@ def merge_intervals(intervals):
             merged.append((s, e))
     return [f"{s//60:02d}:{s%60:02d}-{e//60:02d}:{e%60:02d}" for s, e in merged]
 
-# --- Джерело 1: chaichuk агрегатор ------------------------------------------
+# --- Джерело 1: kolybude API (запланований графік!) -------------------------
+def get_kolybude_token():
+    """OAuth 2.0 client_credentials. Токен діє 10 хв."""
+    if not KOLYBUDE_CLIENT_ID or not KOLYBUDE_CLIENT_SECRET:
+        print("[!] KOLYBUDE_CLIENT_ID/SECRET не задано", file=sys.stderr)
+        return None
+    try:
+        r = requests.post(
+            KOLYBUDE_TOKEN_URL,
+            auth=(KOLYBUDE_CLIENT_ID, KOLYBUDE_CLIENT_SECRET),
+            data={"grant_type": "client_credentials"},
+            timeout=30,
+        )
+        if r.status_code != 200:
+            print(f"[!] kolybude token → {r.status_code}: {r.text[:200]}", file=sys.stderr)
+            return None
+        return r.json().get("access_token")
+    except Exception as e:
+        print(f"[!] kolybude token error: {e}", file=sys.stderr)
+        return None
+
+def fetch_kolybude():
+    """
+    Повертає dict {'ДД.ММ.РР': ['HH:MM-HH:MM', ...]} або None.
+    """
+    token = get_kolybude_token()
+    if not token:
+        return None
+
+    try:
+        r = requests.get(
+            f"{KOLYBUDE_SCHEDULE_URL}?queue={KOLYBUDE_QUEUE}",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=30,
+        )
+        if r.status_code != 200:
+            print(f"[!] kolybude schedules → {r.status_code}: {r.text[:200]}", file=sys.stderr)
+            return None
+        data = r.json()
+    except Exception as e:
+        print(f"[!] kolybude schedules error: {e}", file=sys.stderr)
+        return None
+
+    print(f"[diag] kolybude published: {data.get('published')}", file=sys.stderr)
+    print(f"[diag] kolybude todayDate: {data.get('todayDate')}", file=sys.stderr)
+    print(f"[diag] kolybude tomorrowDate: {data.get('tomorrowDate')}", file=sys.stderr)
+
+    schedules = data.get("schedules", {}).get(KOLYBUDE_QUEUE, {})
+    if not schedules:
+        return None
+
+    result = {}
+    today_iso = data.get("todayDate")
+    tomorrow_iso = data.get("tomorrowDate")
+    published = data.get("published", {})
+
+    if today_iso:
+        y, m, d = today_iso.split("-")
+        date_str = f"{d}.{m}.{y[2:]}"
+        pairs = schedules.get("today", [])
+        intervals = [f"{a}-{b}" for a, b in pairs]
+        result[date_str] = merge_intervals(intervals)
+        # Зберігаємо прапорець чи день опубліковано
+        result[date_str + "_published"] = published.get("today", False)
+
+    if tomorrow_iso:
+        y, m, d = tomorrow_iso.split("-")
+        date_str = f"{d}.{m}.{y[2:]}"
+        pairs = schedules.get("tomorrow", [])
+        intervals = [f"{a}-{b}" for a, b in pairs]
+        result[date_str] = merge_intervals(intervals)
+        result[date_str + "_published"] = published.get("tomorrow", False)
+
+    return result
+
+# --- Джерело 2: chaichuk агрегатор ------------------------------------------
 def fetch_chaichuk():
     try:
         r = requests.get(CHAICHUK_URL, timeout=30)
@@ -69,16 +152,13 @@ def fetch_chaichuk():
 
     vinnytsia = None
     for region in data.get("regions", []):
-        if "vinnyts" in region.get("cpu", "").lower() or "вінниц" in region.get("name_ua", "").lower():
+        if "vinnyts" in region.get("cpu", "").lower():
             vinnytsia = region
             break
-
     if not vinnytsia:
-        print("[!] Вінницька область не знайдена в chaichuk", file=sys.stderr)
         return None
 
-    schedule = vinnytsia.get("schedule", {})
-    queue_data = schedule.get(QUEUE, {})
+    queue_data = vinnytsia.get("schedule", {}).get(QUEUE, {})
     if not queue_data:
         return None
 
@@ -86,36 +166,25 @@ def fetch_chaichuk():
     for date_iso, slots in queue_data.items():
         y, m, d = date_iso.split("-")
         date_str = f"{d}.{m}.{y[2:]}"
-
         intervals = []
         cur = None
         for time_str in sorted(slots.keys()):
             h, mi = map(int, time_str.split(":"))
             slot_idx = h * 2 + (mi // 30)
             val = slots[time_str]
-
             if val == 2:
                 if cur is None:
                     cur = slot_idx
             else:
                 if cur is not None:
-                    start_h = cur // 2
-                    start_m = (cur % 2) * 30
-                    end_h = slot_idx // 2
-                    end_m = (slot_idx % 2) * 30
-                    intervals.append(f"{start_h:02d}:{start_m:02d}-{end_h:02d}:{end_m:02d}")
+                    intervals.append(f"{cur//2:02d}:{(cur%2)*30:02d}-{slot_idx//2:02d}:{(slot_idx%2)*30:02d}")
                     cur = None
-
         if cur is not None:
-            start_h = cur // 2
-            start_m = (cur % 2) * 30
-            intervals.append(f"{start_h:02d}:{start_m:02d}-24:00")
-
+            intervals.append(f"{cur//2:02d}:{(cur%2)*30:02d}-24:00")
         result[date_str] = merge_intervals(intervals)
-
     return result
 
-# --- Джерело 2: wattlo ------------------------------------------------------
+# --- Джерело 3: wattlo ------------------------------------------------------
 def fetch_wattlo():
     try:
         r = requests.get(WATTLO_URL, timeout=30)
@@ -136,14 +205,11 @@ def fetch_wattlo():
             if ch == "1":
                 sh = i // 2
                 sm = (i % 2) * 30
-                if sm == 0:
-                    intervals.append(f"{sh:02d}:00-{sh+1:02d}:00")
-                else:
-                    intervals.append(f"{sh:02d}:30-{sh+1:02d}:00")
+                intervals.append(f"{sh:02d}:{sm:02d}-{sh+1:02d}:00")
         out[full_date] = merge_intervals(intervals)
     return out
 
-# --- Джерело 3: vn-progr ----------------------------------------------------
+# --- Джерело 4: vn-progr ----------------------------------------------------
 def fetch_vnprogr():
     try:
         r = requests.get(VNPROGR_URL, timeout=30)
@@ -240,23 +306,39 @@ def check_alerts(date_str, intervals, state, timestamp):
     yest = (now - timedelta(days=1)).strftime("%d.%m.%y")
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yest)]
 
-# --- НОВА ЛОГІКА: для кожного дня окремо шукає джерело ---------------------
+# --- Розумний вибір джерела для кожного дня ---------------------------------
 def get_day_data(date_str, sources_cache):
     """
     Для конкретного дня шукає дані по черзі в джерелах.
-    Пропускає порожні списки [] (бо це може бути помилка джерела).
+    Для kolybude: приймаємо навіть порожній список, якщо published=true
+    (бо це означає що графік опублікований і відключень немає).
+    Для інших джерел: пропускаємо порожні.
     """
     for source_name, data in sources_cache.items():
         if data is None:
             continue
-        if date_str in data:
-            intervals = data[date_str]
-            # Якщо список порожній — вважаємо "немає даних", пробуємо далі
-            if intervals is not None and len(intervals) > 0:
-                print(f"[✓] {date_str}: взято з {source_name} → {intervals}", file=sys.stderr)
+        if date_str not in data:
+            continue
+
+        intervals = data[date_str]
+
+        # kolybude: довіряємо навіть порожньому, якщо published=true
+        if source_name == "kolybude":
+            published_key = date_str + "_published"
+            if data.get(published_key, False):
+                print(f"[✓] {date_str}: kolybude (опубліковано) → {intervals}", file=sys.stderr)
                 return intervals, source_name
             else:
-                print(f"[!] {date_str}: {source_name} повернув порожній список, пробуємо далі", file=sys.stderr)
+                print(f"[!] {date_str}: kolybude ще не опублікував, пробуємо далі", file=sys.stderr)
+                continue
+
+        # Інші джерела: пропускаємо порожні
+        if intervals is not None and len(intervals) > 0:
+            print(f"[✓] {date_str}: взято з {source_name} → {intervals}", file=sys.stderr)
+            return intervals, source_name
+        else:
+            print(f"[!] {date_str}: {source_name} повернув порожній список, пробуємо далі", file=sys.stderr)
+
     return None, None
 
 def collect():
@@ -264,37 +346,32 @@ def collect():
     today_str = now.strftime("%d.%m.%y")
     tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
 
-    # Завантажуємо всі джерела ОДИН раз (кеш)
     sources_cache = {}
 
-    print("[*] Завантажую chaichuk...", file=sys.stderr)
+    print("[*] Завантажую kolybude (запланований)...", file=sys.stderr)
+    sources_cache["kolybude"] = fetch_kolybude()
+
+    print("[*] Завантажую chaichuk (фактичний)...", file=sys.stderr)
     sources_cache["chaichuk"] = fetch_chaichuk()
-    if sources_cache["chaichuk"]:
-        print(f"[diag] chaichuk дати: {list(sources_cache['chaichuk'].keys())}", file=sys.stderr)
 
-    print("[*] Завантажую wattlo...", file=sys.stderr)
+    print("[*] Завантажую wattlo (фактичний)...", file=sys.stderr)
     sources_cache["wattlo"] = fetch_wattlo()
-    if sources_cache["wattlo"]:
-        print(f"[diag] wattlo дати: {list(sources_cache['wattlo'].keys())}", file=sys.stderr)
 
-    print("[*] Завантажую vn-progr...", file=sys.stderr)
+    print("[*] Завантажую vn-progr (фактичний)...", file=sys.stderr)
     vp = fetch_vnprogr()
     if vp:
         ts = day_start_ts(today_str)
         ti = parse_vnprogr(vp, ts)
         to = parse_vnprogr(vp, ts + 86400)
         sources_cache["vnprogr"] = {today_str: ti, tomorrow_str: to}
-        print(f"[diag] vnprogr: сьогодні={ti}, завтра={to}", file=sys.stderr)
     else:
         sources_cache["vnprogr"] = None
 
-    # Для кожного дня окремо шукаємо джерело
     today_intervals, today_src = get_day_data(today_str, sources_cache)
     tomorrow_intervals, tomorrow_src = get_day_data(tomorrow_str, sources_cache)
 
-    # Визначаємо головне джерело (перше яке дало хоч щось)
     src = today_src or tomorrow_src or "none"
-    print(f"[✓] Джерело: {src}", file=sys.stderr)
+    print(f"[✓] Підсумок: сьогодні={today_src}, завтра={tomorrow_src}", file=sys.stderr)
 
     return today_intervals, tomorrow_intervals, src
 
@@ -339,7 +416,6 @@ def main():
         print("[!] Жодне джерело не дало даних", file=sys.stderr)
         return
 
-    # Фікс опівночі
     cf, ct = f"завтра:{today_str}", f"сьогодні:{today_str}"
     if cf in state and ct not in state:
         state[ct] = state.pop(cf)
