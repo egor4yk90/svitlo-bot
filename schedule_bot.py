@@ -71,12 +71,12 @@ def future_only(intervals, date_str):
     ts = day_start_ts(date_str)
     out = []
     for iv in intervals:
-        end_h = int(iv.split("-")[1].split(":")[0])
+        end_h, end_m = map(int, iv.split("-")[1].split(":"))
         end_dt = datetime.fromtimestamp(ts, tz=TZ)
         if end_h == 24:
             end_dt = end_dt + timedelta(days=1)
         else:
-            end_dt = end_dt.replace(hour=end_h, minute=0, second=0, microsecond=0)
+            end_dt = end_dt.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
         if end_dt > now:
             out.append(iv)
     return out
@@ -121,7 +121,6 @@ def fetch_kolybude():
 
     print(f"[diag] kolybude published: {data.get('published')}", file=sys.stderr)
     print(f"[diag] kolybude todayDate: {data.get('todayDate')}", file=sys.stderr)
-    print(f"[diag] kolybude tomorrowDate: {data.get('tomorrowDate')}", file=sys.stderr)
     print(f"[diag] kolybude RAW: {json.dumps(data.get('schedules', {}), ensure_ascii=False)[:600]}", file=sys.stderr)
 
     schedules = data.get("schedules", {}).get(KOLYBUDE_QUEUE, {})
@@ -326,6 +325,7 @@ def get_day_data(date_str, sources_cache):
         intervals = data[date_str]
 
         # kolybude: довіряємо навіть порожньому, якщо published=true
+        # (порожній опублікований = офіційно "без відключень")
         if source_name == "kolybude":
             if data.get(date_str + "_published", False):
                 print(f"[✓] {date_str}: kolybude (опубліковано) → {intervals}", file=sys.stderr)
@@ -385,24 +385,19 @@ def process_day(label, date_str, new_intervals, state, source):
         print(f"[!] {label} ({date_str}): даних немає в жодному джерелі", file=sys.stderr)
         return
 
-    # API дав порожньо, а раніше були дані → kolybude фільтрує МИНУЛЕ.
-    # Не спамимо "змінився", але ПРОДОВЖУЄМО попередження від old.
-    if not new_intervals and old:
-        print(f"[!] {label}: API дав порожньо (минуле фільтрується) — тримаємо old для алертів", file=sys.stderr)
-        merged = future_only(old, date_str)
-        state[key] = merged
-        check_alerts(date_str, merged, state, day_start_ts(date_str))
-        return
-
-    # Порівнюємо ТІЛЬКИ майбутні інтервали (минулі API прибирає — це не зміна)
-    old_future = future_only(old, date_str) if old else []
-    new_future = future_only(new_intervals, date_str) if new_intervals else []
+    # Порівнюємо ТІЛЬКИ майбутні інтервали (минулі не рахуємо як зміну)
+    old_f = future_only(old, date_str) if old else None
+    new_f = future_only(new_intervals, date_str)
 
     if old is None:
-        send(f"Черга 4.2, {label} ({date_str}):\n{fmt_intervals(new_intervals)}\nУсього: {total_hours(new_intervals):g} год без світла")
-    elif set(old_future) != set(new_future):
-        added = [i for i in new_future if i not in old_future]
-        removed = [i for i in old_future if i not in new_future]
+        # Перший раз бачимо цей день
+        if new_intervals:
+            send(f"Черга 4.2, {label} ({date_str}):\n{fmt_intervals(new_intervals)}\nУсього: {total_hours(new_intervals):g} год без світла")
+        # якщо перший раз і порожньо — не спамимо
+    elif set(old_f or []) != set(new_f):
+        # Реальна зміна майбутнього графіка (додали/скасували)
+        added = [i for i in new_f if i not in (old_f or [])]
+        removed = [i for i in (old_f or []) if i not in new_f]
         lines = [f"Графік 4.2 змінився, {label} ({date_str})"]
         if added:
             lines.append("Додано:\n" + fmt_intervals(added))
@@ -412,10 +407,9 @@ def process_day(label, date_str, new_intervals, state, source):
         lines.append(f"Усього: {total_hours(new_intervals):g} год")
         send("\n".join(lines))
 
-    # Зберігаємо union майбутнього (щоб не втратити інтервали через фільтрацію API)
-    merged = merge_intervals(list(set((new_intervals or [])) | set(old_future)))
-    state[key] = merged
-    check_alerts(date_str, merged, state, day_start_ts(date_str))
+    # Зберігаємо актуальний графік дня (повний, як дав API)
+    state[key] = new_intervals
+    check_alerts(date_str, new_intervals, state, day_start_ts(date_str))
 
 def main():
     try:
