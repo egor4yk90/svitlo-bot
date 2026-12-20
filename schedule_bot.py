@@ -3,9 +3,9 @@
 Графік відключень для Вінниці (черга 4.2).
 Джерела (пріоритет для кожного дня окремо):
   1. kolybude.com API (запланований графік, точний)
-  2. chaichuk/UA-power-outages-monitor (фактичний стан)
-  3. wattlo.poltorak.family (фактичний стан)
-  4. vn-progr JSON (фактичний стан)
+  2. chaichuk/UA-power-outages-monitor (фактичний)
+  3. wattlo.poltorak.family (фактичний)
+  4. vn-progr JSON (фактичний)
 Залежності: pip install requests tzdata
 """
 import json
@@ -21,7 +21,6 @@ import requests
 KOLYBUDE_TOKEN_URL = "https://kolybude.com/api/partners/oauth2/token"
 KOLYBUDE_SCHEDULE_URL = "https://kolybude.com/api/partners/v1/schedules/vinnytsia"
 KOLYBUDE_QUEUE = "4.2"
-KOLYBUDE_REGION = "vinnytsia"
 
 CHAICHUK_URL = "https://raw.githubusercontent.com/chaichuk/UA-power-outages-monitor/main/artifacts/last-message.json"
 WATTLO_URL = "https://wattlo.poltorak.family/v1/regions/vinnytska-oblast.json"
@@ -64,9 +63,26 @@ def merge_intervals(intervals):
             merged.append((s, e))
     return [f"{s//60:02d}:{s%60:02d}-{e//60:02d}:{e%60:02d}" for s, e in merged]
 
+def future_only(intervals, date_str):
+    """Залишає лише інтервали, кінець яких ще не настав."""
+    if not intervals:
+        return []
+    now = datetime.now(TZ)
+    ts = day_start_ts(date_str)
+    out = []
+    for iv in intervals:
+        end_h = int(iv.split("-")[1].split(":")[0])
+        end_dt = datetime.fromtimestamp(ts, tz=TZ)
+        if end_h == 24:
+            end_dt = end_dt + timedelta(days=1)
+        else:
+            end_dt = end_dt.replace(hour=end_h, minute=0, second=0, microsecond=0)
+        if end_dt > now:
+            out.append(iv)
+    return out
+
 # --- Джерело 1: kolybude API (запланований графік!) -------------------------
 def get_kolybude_token():
-    """OAuth 2.0 client_credentials. Токен діє 10 хв."""
     if not KOLYBUDE_CLIENT_ID or not KOLYBUDE_CLIENT_SECRET:
         print("[!] KOLYBUDE_CLIENT_ID/SECRET не задано", file=sys.stderr)
         return None
@@ -86,13 +102,9 @@ def get_kolybude_token():
         return None
 
 def fetch_kolybude():
-    """
-    Повертає dict {'ДД.ММ.РР': ['HH:MM-HH:MM', ...]} або None.
-    """
     token = get_kolybude_token()
     if not token:
         return None
-
     try:
         r = requests.get(
             f"{KOLYBUDE_SCHEDULE_URL}?queue={KOLYBUDE_QUEUE}",
@@ -110,6 +122,7 @@ def fetch_kolybude():
     print(f"[diag] kolybude published: {data.get('published')}", file=sys.stderr)
     print(f"[diag] kolybude todayDate: {data.get('todayDate')}", file=sys.stderr)
     print(f"[diag] kolybude tomorrowDate: {data.get('tomorrowDate')}", file=sys.stderr)
+    print(f"[diag] kolybude RAW: {json.dumps(data.get('schedules', {}), ensure_ascii=False)[:600]}", file=sys.stderr)
 
     schedules = data.get("schedules", {}).get(KOLYBUDE_QUEUE, {})
     if not schedules:
@@ -124,18 +137,15 @@ def fetch_kolybude():
         y, m, d = today_iso.split("-")
         date_str = f"{d}.{m}.{y[2:]}"
         pairs = schedules.get("today", [])
-        intervals = [f"{a}-{b}" for a, b in pairs]
-        result[date_str] = merge_intervals(intervals)
-        # Зберігаємо прапорець чи день опубліковано
-        result[date_str + "_published"] = published.get("today", False)
+        result[date_str] = merge_intervals([f"{a}-{b}" for a, b in pairs])
+        result[date_str + "_published"] = bool(published.get("today", False))
 
     if tomorrow_iso:
         y, m, d = tomorrow_iso.split("-")
         date_str = f"{d}.{m}.{y[2:]}"
         pairs = schedules.get("tomorrow", [])
-        intervals = [f"{a}-{b}" for a, b in pairs]
-        result[date_str] = merge_intervals(intervals)
-        result[date_str + "_published"] = published.get("tomorrow", False)
+        result[date_str] = merge_intervals([f"{a}-{b}" for a, b in pairs])
+        result[date_str + "_published"] = bool(published.get("tomorrow", False))
 
     return result
 
@@ -308,24 +318,16 @@ def check_alerts(date_str, intervals, state, timestamp):
 
 # --- Розумний вибір джерела для кожного дня ---------------------------------
 def get_day_data(date_str, sources_cache):
-    """
-    Для конкретного дня шукає дані по черзі в джерелах.
-    Для kolybude: приймаємо навіть порожній список, якщо published=true
-    (бо це означає що графік опублікований і відключень немає).
-    Для інших джерел: пропускаємо порожні.
-    """
     for source_name, data in sources_cache.items():
         if data is None:
             continue
         if date_str not in data:
             continue
-
         intervals = data[date_str]
 
         # kolybude: довіряємо навіть порожньому, якщо published=true
         if source_name == "kolybude":
-            published_key = date_str + "_published"
-            if data.get(published_key, False):
+            if data.get(date_str + "_published", False):
                 print(f"[✓] {date_str}: kolybude (опубліковано) → {intervals}", file=sys.stderr)
                 return intervals, source_name
             else:
@@ -376,20 +378,31 @@ def collect():
     return today_intervals, tomorrow_intervals, src
 
 # --- Основна логіка ---------------------------------------------------------
-def process_day(label, date_str, new_intervals, state):
+def process_day(label, date_str, new_intervals, state, source):
     key = f"{label}:{date_str}"
     old = state.get(key)
     if new_intervals is None:
         print(f"[!] {label} ({date_str}): даних немає в жодному джерелі", file=sys.stderr)
         return
+
+    # API дав порожньо, а раніше були дані → kolybude фільтрує МИНУЛЕ.
+    # Не спамимо "змінився", але ПРОДОВЖУЄМО попередження від old.
     if not new_intervals and old:
-        print(f"[!] {label}: графік став порожнім — ігноруємо", file=sys.stderr)
+        print(f"[!] {label}: API дав порожньо (минуле фільтрується) — тримаємо old для алертів", file=sys.stderr)
+        merged = future_only(old, date_str)
+        state[key] = merged
+        check_alerts(date_str, merged, state, day_start_ts(date_str))
         return
+
+    # Порівнюємо ТІЛЬКИ майбутні інтервали (минулі API прибирає — це не зміна)
+    old_future = future_only(old, date_str) if old else []
+    new_future = future_only(new_intervals, date_str) if new_intervals else []
+
     if old is None:
         send(f"Черга 4.2, {label} ({date_str}):\n{fmt_intervals(new_intervals)}\nУсього: {total_hours(new_intervals):g} год без світла")
-    elif old != new_intervals:
-        added = [i for i in new_intervals if i not in old]
-        removed = [i for i in old if i not in new_intervals]
+    elif set(old_future) != set(new_future):
+        added = [i for i in new_future if i not in old_future]
+        removed = [i for i in old_future if i not in new_future]
         lines = [f"Графік 4.2 змінився, {label} ({date_str})"]
         if added:
             lines.append("Додано:\n" + fmt_intervals(added))
@@ -398,8 +411,11 @@ def process_day(label, date_str, new_intervals, state):
         lines.append("Тепер:\n" + fmt_intervals(new_intervals))
         lines.append(f"Усього: {total_hours(new_intervals):g} год")
         send("\n".join(lines))
-    state[key] = new_intervals
-    check_alerts(date_str, new_intervals, state, day_start_ts(date_str))
+
+    # Зберігаємо union майбутнього (щоб не втратити інтервали через фільтрацію API)
+    merged = merge_intervals(list(set((new_intervals or [])) | set(old_future)))
+    state[key] = merged
+    check_alerts(date_str, merged, state, day_start_ts(date_str))
 
 def main():
     try:
@@ -416,15 +432,16 @@ def main():
         print("[!] Жодне джерело не дало даних", file=sys.stderr)
         return
 
+    # Фікс опівночі
     cf, ct = f"завтра:{today_str}", f"сьогодні:{today_str}"
     if cf in state and ct not in state:
         state[ct] = state.pop(cf)
         print(f"[✓] Перенесено '{cf}' → '{ct}'")
 
     if ti is not None:
-        process_day("сьогодні", today_str, ti, state)
+        process_day("сьогодні", today_str, ti, state, src)
     if to is not None:
-        process_day("завтра", tomorrow_str, to, state)
+        process_day("завтра", tomorrow_str, to, state, src)
 
     day_keys = [k for k in state if ":" in k]
     for k in day_keys[:-6]:
