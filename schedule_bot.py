@@ -2,16 +2,19 @@
 """
 Графік відключень для Вінниці (черга 4.2).
 Джерела (пріоритет для кожного дня окремо):
-  1. kolybude.com API (запланований) — порожній НЕ є істиною
-  2. chaichuk / wattlo / vn-progr (фактичні) — резерв
-Логіка: kolybude пріоритетний ТІЛЬКИ якщо непорожній.
-        Якщо kolybude=[] а резерв має дані → беремо резерв (kolybude застарів).
+  1. kolybude.com HTML (дзеркало сайту, без затримки API)
+  2. kolybude.com API (резерв)
+  3. chaichuk / wattlo / vn-progr (фактичні, останній резерв)
+Логіка: kolybude пріоритетний ТІЛЬКИ якщо непорожній АБО явно опублікований.
+        Якщо kolybude порожній, а резерв має дані → беремо резерв.
         Якщо ВСІ порожні → офіційно без відключень.
-Retry при 429 (rate limit).
-Залежності: pip install requests tzdata
+Доповнення: у повідомленнях вказує час до наступного відключення
+            і скільки годин без світла залишилось.
+Залежності: pip install requests tzdata beautifulsoup4
 """
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta
@@ -23,6 +26,7 @@ import requests
 # --- Налаштування -----------------------------------------------------------
 KOLYBUDE_TOKEN_URL = "https://kolybude.com/api/partners/oauth2/token"
 KOLYBUDE_SCHEDULE_URL = "https://kolybude.com/api/partners/v1/schedules/vinnytsia"
+KOLYBUDE_HTML_URL = "https://kolybude.com/vinnytsia/cherha-4-2"
 KOLYBUDE_QUEUE = "4.2"
 
 CHAICHUK_URL = "https://raw.githubusercontent.com/chaichuk/UA-power-outages-monitor/main/artifacts/last-message.json"
@@ -41,6 +45,14 @@ KOLYBUDE_CLIENT_SECRET = os.environ.get("KOLYBUDE_CLIENT_SECRET", "")
 TZ = ZoneInfo("Europe/Kyiv")
 ALERT_WINDOW = 10
 MAX_RETRIES = 3
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+
+MONTHS = {
+    "січня": 1, "лютого": 2, "березня": 3, "квітня": 4, "травня": 5, "червня": 6,
+    "липня": 7, "серпня": 8, "вересня": 9, "жовтня": 10, "листопада": 11, "грудня": 12,
+}
 
 # --- Утиліти ----------------------------------------------------------------
 def day_start_ts(date_str: str) -> int:
@@ -84,7 +96,125 @@ def future_only(intervals, date_str):
             out.append(iv)
     return out
 
-# --- Джерело 1: kolybude API (з retry при 429) ------------------------------
+# --- 🔑 НОВЕ: час до наступного відключення + залишок годин -----------------
+def next_outage_info(intervals, date_str):
+    """
+    Повертає (delta_min, remaining_hours) для майбутніх інтервалів.
+    delta_min — хвилин до найближчого початку (або <=0 якщо зараз вимкнено).
+    remaining_hours — сума майбутніх інтервалів від зараз до кінця дня.
+    Повертає (None, 0.0) якщо майбутніх відключень немає.
+    """
+    now = datetime.now(TZ)
+    ts = day_start_ts(date_str)
+    fut = future_only(intervals, date_str)
+    if not fut:
+        return None, 0.0
+
+    next_start = None
+    remaining = 0.0
+    for iv in fut:
+        a, b = iv.split("-")
+        ah, am = map(int, a.split(":")); bh, bm = map(int, b.split(":"))
+        s_dt = to_dt(ts, ah, am)
+        e_dt = to_dt(ts, bh, bm)
+        if e_dt <= s_dt:
+            e_dt += timedelta(days=1)
+        if next_start is None or s_dt < next_start:
+            next_start = s_dt
+        start_eff = max(s_dt, now)
+        if e_dt > start_eff:
+            remaining += (e_dt - start_eff).total_seconds() / 3600
+
+    delta_min = (next_start - now).total_seconds() / 60
+    return delta_min, remaining
+
+def fmt_delta(minutes):
+    if minutes <= 0:
+        return "зараз"
+    minutes = int(round(minutes))
+    if minutes < 60:
+        return f"через ~{minutes} хв"
+    h, m = divmod(minutes, 60)
+    if m == 0:
+        return f"через {h} год"
+    return f"через {h} год {m} хв"
+
+def outage_tail(intervals, date_str):
+    """Рядки '⏭ ...' і '🔋 ...' для додавання в повідомлення."""
+    delta_min, remaining = next_outage_info(intervals, date_str)
+    if delta_min is None:
+        return ["⏭ Наступних відключень немає"]
+    lines = [f"⏭ Наступне відключення {fmt_delta(delta_min)}"]
+    if remaining > 0:
+        lines.append(f"🔋 Залишилось без світла: {remaining:g} год")
+    return lines
+
+# --- Джерело 1a: kolybude HTML (дзеркало сайту) -----------------------------
+def _extract_date(text: str):
+    m = re.search(r"(\d{1,2})\s+([а-яіїєґ]+)\s+(\d{4})", text)
+    if not m:
+        return None
+    day, mon, year = m.group(1), m.group(2).lower(), m.group(3)
+    mm = MONTHS.get(mon)
+    if not mm:
+        return None
+    return f"{int(day):02d}.{mm:02d}.{year[2:]}"
+
+def _extract_intervals(text: str):
+    pairs = re.findall(r"(\d{2}):(\d{2})\s*[–—-]\s*(\d{2}):(\d{2})", text)
+    return [f"{a}:{b}-{c}:{d}" for a, b, c, d in pairs]
+
+def fetch_kolybude_html():
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError:
+        print("[!] beautifulsoup4 не встановлено", file=sys.stderr)
+        return None
+    try:
+        r = requests.get(KOLYBUDE_HTML_URL, headers={"User-Agent": UA}, timeout=30)
+        if r.status_code != 200:
+            print(f"[!] kolybude HTML → {r.status_code}", file=sys.stderr)
+            return None
+        soup = BeautifulSoup(r.text, "html.parser")
+        txt = soup.get_text(" ", strip=True)
+    except Exception as e:
+        print(f"[!] kolybude HTML error: {e}", file=sys.stderr)
+        return None
+
+    i_today = txt.find("Графік на сьогодні")
+    i_tomorrow = txt.find("Графік на завтра")
+    if i_today == -1 and i_tomorrow == -1:
+        print("[!] kolybude HTML: заголовків графіка не знайдено", file=sys.stderr)
+        return None
+
+    result = {}
+    if i_today != -1:
+        end = i_tomorrow if i_tomorrow != -1 else len(txt)
+        block = txt[i_today:end]
+        date_str = _extract_date(block)
+        if date_str:
+            result[date_str] = merge_intervals(_extract_intervals(block))
+            result[date_str + "_published"] = True
+            print(f"[diag] HTML сьогодні {date_str}: {result[date_str]}", file=sys.stderr)
+
+    if i_tomorrow != -1:
+        tail = txt[i_tomorrow:]
+        end = len(tail)
+        for marker in ["Дошка оголошень", "Світло по днях", "Статистика",
+                       "Отримувати сповіщення", "Вінниця та Вінницька область"]:
+            pos = tail.find(marker)
+            if pos != -1:
+                end = min(end, pos)
+        block = tail[:end]
+        date_str = _extract_date(block)
+        if date_str:
+            result[date_str] = merge_intervals(_extract_intervals(block))
+            result[date_str + "_published"] = True
+            print(f"[diag] HTML завтра {date_str}: {result[date_str]}", file=sys.stderr)
+
+    return result if result else None
+
+# --- Джерело 1b: kolybude API (резерв) --------------------------------------
 def get_kolybude_token():
     if not KOLYBUDE_CLIENT_ID or not KOLYBUDE_CLIENT_SECRET:
         print("[!] KOLYBUDE_CLIENT_ID/SECRET не задано", file=sys.stderr)
@@ -99,7 +229,7 @@ def get_kolybude_token():
             )
             if r.status_code == 429:
                 wait = 20 * attempt
-                print(f"[!] kolybude token 429 (rate limit), чекаю {wait}s (спроба {attempt}/{MAX_RETRIES})", file=sys.stderr)
+                print(f"[!] kolybude token 429, чекаю {wait}s ({attempt}/{MAX_RETRIES})", file=sys.stderr)
                 time.sleep(wait)
                 continue
             if r.status_code != 200:
@@ -107,18 +237,17 @@ def get_kolybude_token():
                 return None
             return r.json().get("access_token")
         except Exception as e:
-            print(f"[!] kolybude token error (спроба {attempt}): {e}", file=sys.stderr)
+            print(f"[!] kolybude token error ({attempt}): {e}", file=sys.stderr)
             if attempt < MAX_RETRIES:
                 time.sleep(10)
                 continue
             return None
     return None
 
-def fetch_kolybude():
+def fetch_kolybude_api():
     token = get_kolybude_token()
     if not token:
         return None
-
     data = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -129,7 +258,7 @@ def fetch_kolybude():
             )
             if r.status_code == 429:
                 wait = 20 * attempt
-                print(f"[!] kolybude schedules 429, чекаю {wait}s (спроба {attempt}/{MAX_RETRIES})", file=sys.stderr)
+                print(f"[!] kolybude schedules 429, чекаю {wait}s ({attempt}/{MAX_RETRIES})", file=sys.stderr)
                 time.sleep(wait)
                 continue
             if r.status_code != 200:
@@ -138,42 +267,44 @@ def fetch_kolybude():
             data = r.json()
             break
         except Exception as e:
-            print(f"[!] kolybude schedules error (спроба {attempt}): {e}", file=sys.stderr)
+            print(f"[!] kolybude schedules error ({attempt}): {e}", file=sys.stderr)
             if attempt < MAX_RETRIES:
                 time.sleep(10)
                 continue
             return None
-
     if data is None:
         return None
 
-    print(f"[diag] kolybude published: {data.get('published')}", file=sys.stderr)
-    print(f"[diag] kolybude RAW: {json.dumps(data.get('schedules', {}), ensure_ascii=False)[:600]}", file=sys.stderr)
-
+    print(f"[diag] kolybude API published: {data.get('published')}", file=sys.stderr)
     schedules = data.get("schedules", {}).get(KOLYBUDE_QUEUE, {})
     if not schedules:
         return None
-
     result = {}
     today_iso = data.get("todayDate")
     tomorrow_iso = data.get("tomorrowDate")
     published = data.get("published", {})
-
     if today_iso:
         y, m, d = today_iso.split("-")
-        date_str = f"{d}.{m}.{y[2:]}"
-        pairs = schedules.get("today", [])
-        result[date_str] = merge_intervals([f"{a}-{b}" for a, b in pairs])
-        result[date_str + "_published"] = bool(published.get("today", False))
-
+        ds = f"{d}.{m}.{y[2:]}"
+        result[ds] = merge_intervals([f"{a}-{b}" for a, b in schedules.get("today", [])])
+        result[ds + "_published"] = bool(published.get("today", False))
     if tomorrow_iso:
         y, m, d = tomorrow_iso.split("-")
-        date_str = f"{d}.{m}.{y[2:]}"
-        pairs = schedules.get("tomorrow", [])
-        result[date_str] = merge_intervals([f"{a}-{b}" for a, b in pairs])
-        result[date_str + "_published"] = bool(published.get("tomorrow", False))
-
+        ds = f"{d}.{m}.{y[2:]}"
+        result[ds] = merge_intervals([f"{a}-{b}" for a, b in schedules.get("tomorrow", [])])
+        result[ds + "_published"] = bool(published.get("tomorrow", False))
     return result
+
+def fetch_kolybude():
+    html = fetch_kolybude_html()
+    if html:
+        print("[✓] kolybude: використано HTML (дзеркало сайту)", file=sys.stderr)
+        return html
+    print("[!] kolybude HTML не дав даних, пробую API...", file=sys.stderr)
+    api = fetch_kolybude_api()
+    if api:
+        print("[✓] kolybude: використано API", file=sys.stderr)
+    return api
 
 # --- Джерело 2: chaichuk ----------------------------------------------------
 def fetch_chaichuk():
@@ -199,13 +330,11 @@ def fetch_chaichuk():
     for date_iso, slots in queue_data.items():
         y, m, d = date_iso.split("-")
         date_str = f"{d}.{m}.{y[2:]}"
-        intervals = []
-        cur = None
+        intervals, cur = [], None
         for time_str in sorted(slots.keys()):
             h, mi = map(int, time_str.split(":"))
             slot_idx = h * 2 + (mi // 30)
-            val = slots[time_str]
-            if val == 2:
+            if slots[time_str] == 2:
                 if cur is None:
                     cur = slot_idx
             else:
@@ -236,8 +365,7 @@ def fetch_wattlo():
         intervals = []
         for i, ch in enumerate(bits):
             if ch == "1":
-                sh = i // 2
-                sm = (i % 2) * 30
+                sh, sm = i // 2, (i % 2) * 30
                 intervals.append(f"{sh:02d}:{sm:02d}-{sh+1:02d}:00")
         out[full_date] = merge_intervals(intervals)
     return out
@@ -262,20 +390,15 @@ def parse_vnprogr(data: dict, timestamp: int):
         st = q.get(str(hour), "yes")
         if st == "yes":
             if cur is not None:
-                intervals.append(f"{cur:02d}:00-{hour-1:02d}:00")
-                cur = None
+                intervals.append(f"{cur:02d}:00-{hour-1:02d}:00"); cur = None
         elif st == "no":
-            if cur is None:
-                cur = hour - 1
+            if cur is None: cur = hour - 1
         elif st == "first":
-            if cur is None:
-                cur = hour - 1
-            intervals.append(f"{cur:02d}:00-{hour-1:02d}:30")
-            cur = None
+            if cur is None: cur = hour - 1
+            intervals.append(f"{cur:02d}:00-{hour-1:02d}:30"); cur = None
         elif st == "second":
             if cur is not None:
-                intervals.append(f"{cur:02d}:00-{hour-1:02d}:00")
-                cur = None
+                intervals.append(f"{cur:02d}:00-{hour-1:02d}:00"); cur = None
             intervals.append(f"{hour-1:02d}:30-{hour:02d}:00")
     if cur is not None:
         intervals.append(f"{cur:02d}:00-24:00")
@@ -301,8 +424,7 @@ def total_hours(intervals):
     t = 0
     for iv in intervals:
         a, b = iv.split("-")
-        ah, am = map(int, a.split(":"))
-        bh, bm = map(int, b.split(":"))
+        ah, am = map(int, a.split(":")); bh, bm = map(int, b.split(":"))
         t += ((bh * 60 + bm) - (ah * 60 + am)) / 60
     return t
 
@@ -312,8 +434,7 @@ def fmt_intervals(intervals):
 def to_dt(timestamp, hour, minute=0):
     dt = datetime.fromtimestamp(timestamp, tz=TZ)
     if hour == 24:
-        dt = dt + timedelta(days=1)
-        hour = 0
+        dt = dt + timedelta(days=1); hour = 0
     return dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
 def check_alerts(date_str, intervals, state, timestamp):
@@ -321,22 +442,24 @@ def check_alerts(date_str, intervals, state, timestamp):
         return
     now = datetime.now(TZ)
     notified = state.setdefault("notified", [])
+    # залишок без світла для контексту в alert
+    _, remaining = next_outage_info(intervals, date_str)
     for iv in intervals:
         a, b = iv.split("-")
-        sh, sm = map(int, a.split(":"))
-        eh, em = map(int, b.split(":"))
-        s_dt = to_dt(timestamp, sh, sm)
-        e_dt = to_dt(timestamp, eh, em)
+        sh, sm = map(int, a.split(":")); eh, em = map(int, b.split(":"))
+        s_dt = to_dt(timestamp, sh, sm); e_dt = to_dt(timestamp, eh, em)
         if e_dt <= s_dt:
             e_dt += timedelta(days=1)
         for kind, moment, emoji, verb in (("start", s_dt, "⚡", "вимкнуть"), ("end", e_dt, "💡", "увімкнуть")):
             delta = (moment - now).total_seconds() / 60
             key = f"{date_str}|{iv}|{kind}"
             if 0.5 < delta <= ALERT_WINDOW and key not in notified:
-                send(f"{emoji} Через ~{round(delta)} хв {verb} світло ({iv}, {date_str})")
+                msg = f"{emoji} Через ~{round(delta)} хв {verb} світло ({iv}, {date_str})"
+                if remaining > 0:
+                    msg += f"\n🔋 Залишилось без світла: {remaining:g} год"
+                send(msg)
                 notified.append(key)
-    today = now.strftime("%d.%m.%y")
-    yest = (now - timedelta(days=1)).strftime("%d.%m.%y")
+    today = now.strftime("%d.%m.%y"); yest = (now - timedelta(days=1)).strftime("%d.%m.%y")
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yest)]
 
 # --- 🔑 Хрест-перевірка джерел ----------------------------------------------
@@ -346,25 +469,21 @@ def get_day_data(date_str, sources_cache):
     kb_intervals = kb.get(date_str) if kb_has else None
     kb_published = bool(kb.get(date_str + "_published", False)) if kb_has else False
 
-    # 1. kolybude непорожній → довіряємо
     if kb_intervals:
         print(f"[✓] {date_str}: kolybude (непорожній) → {kb_intervals}", file=sys.stderr)
         return kb_intervals, "kolybude"
 
-    # 2. kolybude порожній/недоступний → резервне з даними
     for name in ["chaichuk", "wattlo", "vnprogr"]:
         d = sources_cache.get(name)
         if d and date_str in d and d[date_str]:
-            reason = "застарів" if kb_has else "недоступний (429/помилка)"
+            reason = "застарів/не опублікував" if kb_has else "недоступний"
             print(f"[!] {date_str}: kolybude=[]/None але {name} має дані → беремо {name} (kolybude {reason}!)", file=sys.stderr)
             return d[date_str], name
 
-    # 3. kolybude опублікований і порожній, резервні порожні → без відключень
     if kb_published:
         print(f"[✓] {date_str}: kolybude=[] (опубліковано), резервні порожні → без відключень", file=sys.stderr)
         return [], "kolybude"
 
-    # 4. нічого немає
     print(f"[!] {date_str}: жодне джерело не має даних", file=sys.stderr)
     return None, None
 
@@ -375,7 +494,7 @@ def collect():
 
     sources_cache = {}
 
-    print("[*] Завантажую kolybude (запланований)...", file=sys.stderr)
+    print("[*] Завантажую kolybude (HTML → API)...", file=sys.stderr)
     sources_cache["kolybude"] = fetch_kolybude()
 
     print("[*] Завантажую chaichuk (фактичний)...", file=sys.stderr)
@@ -388,9 +507,8 @@ def collect():
     vp = fetch_vnprogr()
     if vp:
         ts = day_start_ts(today_str)
-        ti = parse_vnprogr(vp, ts)
-        to = parse_vnprogr(vp, ts + 86400)
-        sources_cache["vnprogr"] = {today_str: ti, tomorrow_str: to}
+        sources_cache["vnprogr"] = {today_str: parse_vnprogr(vp, ts),
+                                     tomorrow_str: parse_vnprogr(vp, ts + 86400)}
     else:
         sources_cache["vnprogr"] = None
 
@@ -399,7 +517,6 @@ def collect():
 
     src = today_src or tomorrow_src or "none"
     print(f"[✓] Підсумок: сьогодні={today_src}, завтра={tomorrow_src}", file=sys.stderr)
-
     return today_intervals, tomorrow_intervals, src
 
 # --- Основна логіка ---------------------------------------------------------
@@ -407,15 +524,20 @@ def process_day(label, date_str, new_intervals, state, source):
     key = f"{label}:{date_str}"
     old = state.get(key)
     if new_intervals is None:
-        print(f"[!] {label} ({date_str}): даних немає в жодному джерелі", file=sys.stderr)
+        print(f"[!] {label} ({date_str}): даних немає — не чіпаю state", file=sys.stderr)
         return
 
     old_f = future_only(old, date_str) if old else None
     new_f = future_only(new_intervals, date_str)
 
-    if old is None:
+    # ФІКС: old=None АБО old=[] (пусто) = перше бачення, а не "зміна"
+    if not old:
         if new_intervals:
-            send(f"Черга 4.2, {label} ({date_str}):\n{fmt_intervals(new_intervals)}\nУсього: {total_hours(new_intervals):g} год без світла")
+            msg = (f"Черга 4.2, {label} ({date_str}):\n"
+                   f"{fmt_intervals(new_intervals)}\n"
+                   f"Усього: {total_hours(new_intervals):g} год без світла")
+            msg += "\n" + "\n".join(outage_tail(new_intervals, date_str))
+            send(msg)
     elif set(old_f or []) != set(new_f):
         added = [i for i in new_f if i not in (old_f or [])]
         removed = [i for i in (old_f or []) if i not in new_f]
@@ -426,6 +548,7 @@ def process_day(label, date_str, new_intervals, state, source):
             lines.append("Прибрано:\n" + fmt_intervals(removed))
         lines.append("Тепер:\n" + fmt_intervals(new_intervals))
         lines.append(f"Усього: {total_hours(new_intervals):g} год")
+        lines += outage_tail(new_intervals, date_str)
         send("\n".join(lines))
 
     state[key] = new_intervals
@@ -443,11 +566,11 @@ def main():
 
     ti, to, src = collect()
     if src == "none":
-        print("[!] Жодне джерело не дало даних — state.json НЕ оновлюю (чекаю наступного cron)", file=sys.stderr)
+        print("[!] Жодне джерело не дало даних — state.json НЕ оновлюю", file=sys.stderr)
         return
 
     cf, ct = f"завтра:{today_str}", f"сьогодні:{today_str}"
-    if cf in state and ct not in state:
+    if cf in state and ct not in state and state[cf]:
         state[ct] = state.pop(cf)
         print(f"[✓] Перенесено '{cf}' → '{ct}'")
 
