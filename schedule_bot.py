@@ -2,10 +2,13 @@
 """
 Графік відключень для Вінниці (черга 4.2).
 Джерела (пріоритет для кожного дня окремо):
-  1. kolybude.com API (запланований графік, точний)
+  1. kolybude.com API (запланований, точний) — але порожній НЕ є істиною
   2. chaichuk/UA-power-outages-monitor (фактичний)
   3. wattlo.poltorak.family (фактичний)
   4. vn-progr JSON (фактичний)
+Логіка: kolybude пріоритетний ТІЛЬКИ якщо непорожній.
+        Якщо kolybude=[] а резервні мають дані → беремо резервні (kolybude застарів).
+        Якщо ВСІ порожні → офіційно без відключень.
 Залежності: pip install requests tzdata
 """
 import json
@@ -120,7 +123,6 @@ def fetch_kolybude():
         return None
 
     print(f"[diag] kolybude published: {data.get('published')}", file=sys.stderr)
-    print(f"[diag] kolybude todayDate: {data.get('todayDate')}", file=sys.stderr)
     print(f"[diag] kolybude RAW: {json.dumps(data.get('schedules', {}), ensure_ascii=False)[:600]}", file=sys.stderr)
 
     schedules = data.get("schedules", {}).get(KOLYBUDE_QUEUE, {})
@@ -315,32 +317,40 @@ def check_alerts(date_str, intervals, state, timestamp):
     yest = (now - timedelta(days=1)).strftime("%d.%m.%y")
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yest)]
 
-# --- Розумний вибір джерела для кожного дня ---------------------------------
+# --- 🔑 НОВА ЛОГІКА: хрест-перевірка джерел ---------------------------------
 def get_day_data(date_str, sources_cache):
-    for source_name, data in sources_cache.items():
-        if data is None:
-            continue
-        if date_str not in data:
-            continue
-        intervals = data[date_str]
+    """
+    Пріоритет:
+      1. kolybude НЕпорожній → беремо (запланований, найкращий)
+      2. kolybude порожній, але резервне джерело має дані → беремо резервне
+         (kolybude застарів / не отримав оновлення)
+      3. kolybude опублікований і ВСІ резервні порожні → офіційно без відключень
+      4. kolybude не опублікував і резервні порожні → None (чекати)
+    """
+    kb = sources_cache.get("kolybude")
+    kb_has = kb is not None and date_str in kb
+    kb_intervals = kb.get(date_str) if kb_has else None
+    kb_published = bool(kb.get(date_str + "_published", False)) if kb_has else False
 
-        # kolybude: довіряємо навіть порожньому, якщо published=true
-        # (порожній опублікований = офіційно "без відключень")
-        if source_name == "kolybude":
-            if data.get(date_str + "_published", False):
-                print(f"[✓] {date_str}: kolybude (опубліковано) → {intervals}", file=sys.stderr)
-                return intervals, source_name
-            else:
-                print(f"[!] {date_str}: kolybude ще не опублікував, пробуємо далі", file=sys.stderr)
-                continue
+    # 1. kolybude непорожній — довіряємо повністю
+    if kb_intervals:
+        print(f"[✓] {date_str}: kolybude (непорожній) → {kb_intervals}", file=sys.stderr)
+        return kb_intervals, "kolybude"
 
-        # Інші джерела: пропускаємо порожні
-        if intervals is not None and len(intervals) > 0:
-            print(f"[✓] {date_str}: взято з {source_name} → {intervals}", file=sys.stderr)
-            return intervals, source_name
-        else:
-            print(f"[!] {date_str}: {source_name} повернув порожній список, пробуємо далі", file=sys.stderr)
+    # 2. kolybude порожній — шукаємо резервне з даними
+    for name in ["chaichuk", "wattlo", "vnprogr"]:
+        d = sources_cache.get(name)
+        if d and date_str in d and d[date_str]:
+            print(f"[!] {date_str}: kolybude=[] але {name} має дані → беремо {name} (kolybude застарів!)", file=sys.stderr)
+            return d[date_str], name
 
+    # 3. kolybude опублікований і порожній, резервні теж порожні → без відключень
+    if kb_published:
+        print(f"[✓] {date_str}: kolybude=[] (опубліковано), резервні порожні → без відключень", file=sys.stderr)
+        return [], "kolybude"
+
+    # 4. нічого немає
+    print(f"[!] {date_str}: жодне джерело не має даних", file=sys.stderr)
     return None, None
 
 def collect():
@@ -390,12 +400,9 @@ def process_day(label, date_str, new_intervals, state, source):
     new_f = future_only(new_intervals, date_str)
 
     if old is None:
-        # Перший раз бачимо цей день
         if new_intervals:
             send(f"Черга 4.2, {label} ({date_str}):\n{fmt_intervals(new_intervals)}\nУсього: {total_hours(new_intervals):g} год без світла")
-        # якщо перший раз і порожньо — не спамимо
     elif set(old_f or []) != set(new_f):
-        # Реальна зміна майбутнього графіка (додали/скасували)
         added = [i for i in new_f if i not in (old_f or [])]
         removed = [i for i in (old_f or []) if i not in new_f]
         lines = [f"Графік 4.2 змінився, {label} ({date_str})"]
@@ -407,7 +414,6 @@ def process_day(label, date_str, new_intervals, state, source):
         lines.append(f"Усього: {total_hours(new_intervals):g} год")
         send("\n".join(lines))
 
-    # Зберігаємо актуальний графік дня (повний, як дав API)
     state[key] = new_intervals
     check_alerts(date_str, new_intervals, state, day_start_ts(date_str))
 
