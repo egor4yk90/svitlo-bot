@@ -2,18 +2,18 @@
 """
 Графік відключень для Вінниці (черга 4.2).
 Джерела (пріоритет для кожного дня окремо):
-  1. kolybude.com API (запланований, точний) — але порожній НЕ є істиною
-  2. chaichuk/UA-power-outages-monitor (фактичний)
-  3. wattlo.poltorak.family (фактичний)
-  4. vn-progr JSON (фактичний)
+  1. kolybude.com API (запланований) — порожній НЕ є істиною
+  2. chaichuk / wattlo / vn-progr (фактичні) — резерв
 Логіка: kolybude пріоритетний ТІЛЬКИ якщо непорожній.
-        Якщо kolybude=[] а резервні мають дані → беремо резервні (kolybude застарів).
+        Якщо kolybude=[] а резерв має дані → беремо резерв (kolybude застарів).
         Якщо ВСІ порожні → офіційно без відключень.
+Retry при 429 (rate limit).
 Залежності: pip install requests tzdata
 """
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -40,6 +40,7 @@ KOLYBUDE_CLIENT_SECRET = os.environ.get("KOLYBUDE_CLIENT_SECRET", "")
 
 TZ = ZoneInfo("Europe/Kyiv")
 ALERT_WINDOW = 10
+MAX_RETRIES = 3
 
 # --- Утиліти ----------------------------------------------------------------
 def day_start_ts(date_str: str) -> int:
@@ -67,7 +68,6 @@ def merge_intervals(intervals):
     return [f"{s//60:02d}:{s%60:02d}-{e//60:02d}:{e%60:02d}" for s, e in merged]
 
 def future_only(intervals, date_str):
-    """Залишає лише інтервали, кінець яких ще не настав."""
     if not intervals:
         return []
     now = datetime.now(TZ)
@@ -84,42 +84,67 @@ def future_only(intervals, date_str):
             out.append(iv)
     return out
 
-# --- Джерело 1: kolybude API (запланований графік!) -------------------------
+# --- Джерело 1: kolybude API (з retry при 429) ------------------------------
 def get_kolybude_token():
     if not KOLYBUDE_CLIENT_ID or not KOLYBUDE_CLIENT_SECRET:
         print("[!] KOLYBUDE_CLIENT_ID/SECRET не задано", file=sys.stderr)
         return None
-    try:
-        r = requests.post(
-            KOLYBUDE_TOKEN_URL,
-            auth=(KOLYBUDE_CLIENT_ID, KOLYBUDE_CLIENT_SECRET),
-            data={"grant_type": "client_credentials"},
-            timeout=30,
-        )
-        if r.status_code != 200:
-            print(f"[!] kolybude token → {r.status_code}: {r.text[:200]}", file=sys.stderr)
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            r = requests.post(
+                KOLYBUDE_TOKEN_URL,
+                auth=(KOLYBUDE_CLIENT_ID, KOLYBUDE_CLIENT_SECRET),
+                data={"grant_type": "client_credentials"},
+                timeout=30,
+            )
+            if r.status_code == 429:
+                wait = 20 * attempt
+                print(f"[!] kolybude token 429 (rate limit), чекаю {wait}s (спроба {attempt}/{MAX_RETRIES})", file=sys.stderr)
+                time.sleep(wait)
+                continue
+            if r.status_code != 200:
+                print(f"[!] kolybude token → {r.status_code}: {r.text[:200]}", file=sys.stderr)
+                return None
+            return r.json().get("access_token")
+        except Exception as e:
+            print(f"[!] kolybude token error (спроба {attempt}): {e}", file=sys.stderr)
+            if attempt < MAX_RETRIES:
+                time.sleep(10)
+                continue
             return None
-        return r.json().get("access_token")
-    except Exception as e:
-        print(f"[!] kolybude token error: {e}", file=sys.stderr)
-        return None
+    return None
 
 def fetch_kolybude():
     token = get_kolybude_token()
     if not token:
         return None
-    try:
-        r = requests.get(
-            f"{KOLYBUDE_SCHEDULE_URL}?queue={KOLYBUDE_QUEUE}",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=30,
-        )
-        if r.status_code != 200:
-            print(f"[!] kolybude schedules → {r.status_code}: {r.text[:200]}", file=sys.stderr)
+
+    data = None
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            r = requests.get(
+                f"{KOLYBUDE_SCHEDULE_URL}?queue={KOLYBUDE_QUEUE}",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=30,
+            )
+            if r.status_code == 429:
+                wait = 20 * attempt
+                print(f"[!] kolybude schedules 429, чекаю {wait}s (спроба {attempt}/{MAX_RETRIES})", file=sys.stderr)
+                time.sleep(wait)
+                continue
+            if r.status_code != 200:
+                print(f"[!] kolybude schedules → {r.status_code}: {r.text[:200]}", file=sys.stderr)
+                return None
+            data = r.json()
+            break
+        except Exception as e:
+            print(f"[!] kolybude schedules error (спроба {attempt}): {e}", file=sys.stderr)
+            if attempt < MAX_RETRIES:
+                time.sleep(10)
+                continue
             return None
-        data = r.json()
-    except Exception as e:
-        print(f"[!] kolybude schedules error: {e}", file=sys.stderr)
+
+    if data is None:
         return None
 
     print(f"[diag] kolybude published: {data.get('published')}", file=sys.stderr)
@@ -150,7 +175,7 @@ def fetch_kolybude():
 
     return result
 
-# --- Джерело 2: chaichuk агрегатор ------------------------------------------
+# --- Джерело 2: chaichuk ----------------------------------------------------
 def fetch_chaichuk():
     try:
         r = requests.get(CHAICHUK_URL, timeout=30)
@@ -160,7 +185,6 @@ def fetch_chaichuk():
     except Exception as e:
         print(f"[!] chaichuk: {e}", file=sys.stderr)
         return None
-
     vinnytsia = None
     for region in data.get("regions", []):
         if "vinnyts" in region.get("cpu", "").lower():
@@ -168,11 +192,9 @@ def fetch_chaichuk():
             break
     if not vinnytsia:
         return None
-
     queue_data = vinnytsia.get("schedule", {}).get(QUEUE, {})
     if not queue_data:
         return None
-
     result = {}
     for date_iso, slots in queue_data.items():
         y, m, d = date_iso.split("-")
@@ -317,34 +339,27 @@ def check_alerts(date_str, intervals, state, timestamp):
     yest = (now - timedelta(days=1)).strftime("%d.%m.%y")
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yest)]
 
-# --- 🔑 НОВА ЛОГІКА: хрест-перевірка джерел ---------------------------------
+# --- 🔑 Хрест-перевірка джерел ----------------------------------------------
 def get_day_data(date_str, sources_cache):
-    """
-    Пріоритет:
-      1. kolybude НЕпорожній → беремо (запланований, найкращий)
-      2. kolybude порожній, але резервне джерело має дані → беремо резервне
-         (kolybude застарів / не отримав оновлення)
-      3. kolybude опублікований і ВСІ резервні порожні → офіційно без відключень
-      4. kolybude не опублікував і резервні порожні → None (чекати)
-    """
     kb = sources_cache.get("kolybude")
     kb_has = kb is not None and date_str in kb
     kb_intervals = kb.get(date_str) if kb_has else None
     kb_published = bool(kb.get(date_str + "_published", False)) if kb_has else False
 
-    # 1. kolybude непорожній — довіряємо повністю
+    # 1. kolybude непорожній → довіряємо
     if kb_intervals:
         print(f"[✓] {date_str}: kolybude (непорожній) → {kb_intervals}", file=sys.stderr)
         return kb_intervals, "kolybude"
 
-    # 2. kolybude порожній — шукаємо резервне з даними
+    # 2. kolybude порожній/недоступний → резервне з даними
     for name in ["chaichuk", "wattlo", "vnprogr"]:
         d = sources_cache.get(name)
         if d and date_str in d and d[date_str]:
-            print(f"[!] {date_str}: kolybude=[] але {name} має дані → беремо {name} (kolybude застарів!)", file=sys.stderr)
+            reason = "застарів" if kb_has else "недоступний (429/помилка)"
+            print(f"[!] {date_str}: kolybude=[]/None але {name} має дані → беремо {name} (kolybude {reason}!)", file=sys.stderr)
             return d[date_str], name
 
-    # 3. kolybude опублікований і порожній, резервні теж порожні → без відключень
+    # 3. kolybude опублікований і порожній, резервні порожні → без відключень
     if kb_published:
         print(f"[✓] {date_str}: kolybude=[] (опубліковано), резервні порожні → без відключень", file=sys.stderr)
         return [], "kolybude"
@@ -395,7 +410,6 @@ def process_day(label, date_str, new_intervals, state, source):
         print(f"[!] {label} ({date_str}): даних немає в жодному джерелі", file=sys.stderr)
         return
 
-    # Порівнюємо ТІЛЬКИ майбутні інтервали (минулі не рахуємо як зміну)
     old_f = future_only(old, date_str) if old else None
     new_f = future_only(new_intervals, date_str)
 
@@ -429,10 +443,9 @@ def main():
 
     ti, to, src = collect()
     if src == "none":
-        print("[!] Жодне джерело не дало даних", file=sys.stderr)
+        print("[!] Жодне джерело не дало даних — state.json НЕ оновлюю (чекаю наступного cron)", file=sys.stderr)
         return
 
-    # Фікс опівночі
     cf, ct = f"завтра:{today_str}", f"сьогодні:{today_str}"
     if cf in state and ct not in state:
         state[ct] = state.pop(cf)
