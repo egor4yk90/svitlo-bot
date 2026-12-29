@@ -10,6 +10,7 @@
         Якщо ВСІ порожні → офіційно без відключень.
 Доповнення: у повідомленнях вказує час до наступного відключення
             і скільки годин без світла залишилось.
+            Якщо залишок < 30 хв → "На сьогодні відключень більше не заплановано".
 Залежності: pip install requests tzdata beautifulsoup4
 """
 import json
@@ -45,6 +46,7 @@ KOLYBUDE_CLIENT_SECRET = os.environ.get("KOLYBUDE_CLIENT_SECRET", "")
 TZ = ZoneInfo("Europe/Kyiv")
 ALERT_WINDOW = 10
 MAX_RETRIES = 3
+REMAINING_THRESHOLD = 0.25  # год; нижче — "більше не заплановано"
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -96,7 +98,13 @@ def future_only(intervals, date_str):
             out.append(iv)
     return out
 
-# --- 🔑 НОВЕ: час до наступного відключення + залишок годин -----------------
+def to_dt(timestamp, hour, minute=0):
+    dt = datetime.fromtimestamp(timestamp, tz=TZ)
+    if hour == 24:
+        dt = dt + timedelta(days=1); hour = 0
+    return dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+# --- 🔑 Час до наступного відключення + залишок годин -----------------------
 def next_outage_info(intervals, date_str):
     """
     Повертає (delta_min, remaining_hours) для майбутніх інтервалів.
@@ -139,14 +147,30 @@ def fmt_delta(minutes):
         return f"через {h} год"
     return f"через {h} год {m} хв"
 
+def fmt_remaining(remaining):
+    """
+    Форматує залишок годин.
+    Якщо < REMAINING_THRESHOLD (0.5 год) → "більше не заплановано".
+    Інакше → "X год" (або "X год Y хв").
+    """
+    if remaining <= 0:
+        return "На сьогодні відключень більше не заплановано"
+    if remaining < REMAINING_THRESHOLD:
+        return "На сьогодні відключень більше не заплановано"
+    # Покращений вивід: 2.5 → "2 год 30 хв"
+    total_min = int(round(remaining * 60))
+    h, m = divmod(total_min, 60)
+    if m == 0:
+        return f"Залишилось без світла: {h} год"
+    return f"Залишилось без світла: {h} год {m} хв"
+
 def outage_tail(intervals, date_str):
     """Рядки '⏭ ...' і '🔋 ...' для додавання в повідомлення."""
     delta_min, remaining = next_outage_info(intervals, date_str)
     if delta_min is None:
         return ["⏭ Наступних відключень немає"]
     lines = [f"⏭ Наступне відключення {fmt_delta(delta_min)}"]
-    if remaining > 0:
-        lines.append(f"🔋 Залишилось без світла: {remaining:g} год")
+    lines.append(f"🔋 {fmt_remaining(remaining)}")
     return lines
 
 # --- Джерело 1a: kolybude HTML (дзеркало сайту) -----------------------------
@@ -431,18 +455,11 @@ def total_hours(intervals):
 def fmt_intervals(intervals):
     return "\n".join(f"• {i}" for i in intervals) if intervals else "без відключень"
 
-def to_dt(timestamp, hour, minute=0):
-    dt = datetime.fromtimestamp(timestamp, tz=TZ)
-    if hour == 24:
-        dt = dt + timedelta(days=1); hour = 0
-    return dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
-
 def check_alerts(date_str, intervals, state, timestamp):
     if not intervals:
         return
     now = datetime.now(TZ)
     notified = state.setdefault("notified", [])
-    # залишок без світла для контексту в alert
     _, remaining = next_outage_info(intervals, date_str)
     for iv in intervals:
         a, b = iv.split("-")
@@ -455,8 +472,7 @@ def check_alerts(date_str, intervals, state, timestamp):
             key = f"{date_str}|{iv}|{kind}"
             if 0.5 < delta <= ALERT_WINDOW and key not in notified:
                 msg = f"{emoji} Через ~{round(delta)} хв {verb} світло ({iv}, {date_str})"
-                if remaining > 0:
-                    msg += f"\n🔋 Залишилось без світла: {remaining:g} год"
+                msg += f"\n🔋 {fmt_remaining(remaining)}"
                 send(msg)
                 notified.append(key)
     today = now.strftime("%d.%m.%y"); yest = (now - timedelta(days=1)).strftime("%d.%m.%y")
@@ -530,7 +546,6 @@ def process_day(label, date_str, new_intervals, state, source):
     old_f = future_only(old, date_str) if old else None
     new_f = future_only(new_intervals, date_str)
 
-    # ФІКС: old=None АБО old=[] (пусто) = перше бачення, а не "зміна"
     if not old:
         if new_intervals:
             msg = (f"Черга 4.2, {label} ({date_str}):\n"
