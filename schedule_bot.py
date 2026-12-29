@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Графік відключень для Вінниці.
-Дві черги, два боти:
-  - 4.2 (дім) → TG_TOKEN / TG_CHAT
-  - 3.2 (робота) → TG_TOKEN_WORK / TG_CHAT_WORK
+Один бот, два чати:
+  - 4.2 (дім) → TG_CHAT
+  - 3.2 (робота) → TG_CHAT_WORK
 Джерела (пріоритет):
   1. kolybude.com HTML (дзеркало сайту)
   2. kolybude.com API (резерв)
@@ -30,18 +30,12 @@ CHAICHUK_URL = "https://raw.githubusercontent.com/chaichuk/UA-power-outages-moni
 WATTLO_URL = "https://wattlo.poltorak.family/v1/regions/vinnytska-oblast.json"
 VNPROGR_URL = "https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data/Vinnytsiaoblenerho.json"
 
-VNPROGR_QUEUE = "GPV4.2"
 STATE_FILE = Path(__file__).with_name("state.json")
 
-# Домашня черга 4.2
-TG_TOKEN_HOME = os.environ.get("TG_TOKEN", "")
-TG_CHAT_HOME = os.environ.get("TG_CHAT", "")
-QUEUE_HOME = "4.2"
-
-# Робоча черга 3.2
-TG_TOKEN_WORK = os.environ.get("TG_TOKEN_WORK", "")
-TG_CHAT_WORK = os.environ.get("TG_CHAT_WORK", "")
-QUEUE_WORK = "3.2"
+# Один бот, два чати
+TG_TOKEN = os.environ.get("TG_TOKEN", "")
+TG_CHAT_HOME = os.environ.get("TG_CHAT", "")        # домашній чат (4.2)
+TG_CHAT_WORK = os.environ.get("TG_CHAT_WORK", "")   # робочий чат (3.2)
 
 KOLYBUDE_CLIENT_ID = os.environ.get("KOLYBUDE_CLIENT_ID", "")
 KOLYBUDE_CLIENT_SECRET = os.environ.get("KOLYBUDE_CLIENT_SECRET", "")
@@ -49,7 +43,7 @@ KOLYBUDE_CLIENT_SECRET = os.environ.get("KOLYBUDE_CLIENT_SECRET", "")
 TZ = ZoneInfo("Europe/Kyiv")
 ALERT_WINDOW = 10
 MAX_RETRIES = 3
-REMAINING_THRESHOLD = 0.5
+REMAINING_THRESHOLD = 0.25
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -156,7 +150,7 @@ def outage_tail(intervals, date_str):
         return ["⏭ Наступних відключень немає"]
     return [f"⏭ Наступне відключення {fmt_delta(delta_min)}", f"🔋 {fmt_remaining(remaining)}"]
 
-# --- Джерела даних (універсальні для будь-якої черги) -----------------------
+# --- Джерела даних ----------------------------------------------------------
 def _extract_date(text: str):
     m = re.search(r"(\d{1,2})\s+([а-яіїєґ]+)\s+(\d{4})", text)
     if not m:
@@ -379,13 +373,13 @@ def fetch_vnprogr(queue, timestamp):
     return intervals
 
 # --- Telegram ---------------------------------------------------------------
-def send(text: str, token: str, chat: str):
-    if not token or not chat:
+def send(text: str, chat: str):
+    if not TG_TOKEN or not chat:
         return
     for chat_id in [c.strip() for c in chat.split(",") if c.strip()]:
         try:
             requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
+                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
                 data={"chat_id": chat_id, "text": text}, timeout=30,
             ).raise_for_status()
         except Exception as e:
@@ -402,7 +396,7 @@ def total_hours(intervals):
 def fmt_intervals(intervals):
     return "\n".join(f"• {i}" for i in intervals) if intervals else "без відключень"
 
-def check_alerts(date_str, intervals, state, timestamp, token, chat):
+def check_alerts(date_str, intervals, state, timestamp, chat):
     if not intervals:
         return
     now = datetime.now(TZ)
@@ -420,23 +414,21 @@ def check_alerts(date_str, intervals, state, timestamp, token, chat):
             if 0.5 < delta <= ALERT_WINDOW and key not in notified:
                 msg = f"{emoji} Через ~{round(delta)} хв {verb} світло ({iv}, {date_str})"
                 msg += f"\n🔋 {fmt_remaining(remaining)}"
-                send(msg, token, chat)
+                send(msg, chat)
                 notified.append(key)
     today = now.strftime("%d.%m.%y"); yest = (now - timedelta(days=1)).strftime("%d.%m.%y")
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yest)]
 
 # --- Основна логіка для однієї черги ----------------------------------------
-def run_for_queue(queue, token, chat, state):
-    """Запускає логіку для однієї черги з окремим ботом."""
+def run_for_queue(queue, chat, state):
     print(f"\n{'='*60}", file=sys.stderr)
-    print(f"[*] Черга {queue}", file=sys.stderr)
+    print(f"[*] Черга {queue} → чат {chat}", file=sys.stderr)
     print(f"{'='*60}", file=sys.stderr)
 
     now = datetime.now(TZ)
     today_str = now.strftime("%d.%m.%y")
     tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
 
-    # Завантажуємо джерела
     sources_cache = {}
     sources_cache["kolybude"] = fetch_kolybude(queue)
     sources_cache["chaichuk"] = fetch_chaichuk(queue)
@@ -446,7 +438,6 @@ def run_for_queue(queue, token, chat, state):
     vp_tomorrow = fetch_vnprogr(queue, day_start_ts(today_str) + 86400)
     sources_cache["vnprogr"] = {today_str: vp, tomorrow_str: vp_tomorrow}
 
-    # Вибираємо джерело для кожного дня
     def get_day_data(date_str):
         kb = sources_cache.get("kolybude")
         kb_has = kb is not None and date_str in kb
@@ -476,12 +467,10 @@ def run_for_queue(queue, token, chat, state):
         print(f"[!] {queue}: жодне джерело не дало даних", file=sys.stderr)
         return state
 
-    # Фікс опівночі
     cf, ct = f"завтра:{today_str}", f"сьогодні:{today_str}"
     if cf in state and ct not in state and state[cf]:
         state[ct] = state.pop(cf)
 
-    # Обробляємо сьогодні
     key_today = f"сьогодні:{today_str}"
     old_today = state.get(key_today)
     if today_intervals is not None:
@@ -494,7 +483,7 @@ def run_for_queue(queue, token, chat, state):
                        f"{fmt_intervals(today_intervals)}\n"
                        f"Усього: {total_hours(today_intervals):g} год без світла")
                 msg += "\n" + "\n".join(outage_tail(today_intervals, today_str))
-                send(msg, token, chat)
+                send(msg, chat)
         elif set(old_f or []) != set(new_f):
             added = [i for i in new_f if i not in (old_f or [])]
             removed = [i for i in (old_f or []) if i not in new_f]
@@ -506,12 +495,11 @@ def run_for_queue(queue, token, chat, state):
             lines.append("Тепер:\n" + fmt_intervals(today_intervals))
             lines.append(f"Усього: {total_hours(today_intervals):g} год")
             lines += outage_tail(today_intervals, today_str)
-            send("\n".join(lines), token, chat)
+            send("\n".join(lines), chat)
 
         state[key_today] = today_intervals
-        check_alerts(today_str, today_intervals, state, day_start_ts(today_str), token, chat)
+        check_alerts(today_str, today_intervals, state, day_start_ts(today_str), chat)
 
-    # Обробляємо завтра
     key_tomorrow = f"завтра:{tomorrow_str}"
     old_tomorrow = state.get(key_tomorrow)
     if tomorrow_intervals is not None:
@@ -524,7 +512,7 @@ def run_for_queue(queue, token, chat, state):
                        f"{fmt_intervals(tomorrow_intervals)}\n"
                        f"Усього: {total_hours(tomorrow_intervals):g} год без світла")
                 msg += "\n" + "\n".join(outage_tail(tomorrow_intervals, tomorrow_str))
-                send(msg, token, chat)
+                send(msg, chat)
         elif set(old_f or []) != set(new_f):
             added = [i for i in new_f if i not in (old_f or [])]
             removed = [i for i in (old_f or []) if i not in new_f]
@@ -536,10 +524,10 @@ def run_for_queue(queue, token, chat, state):
             lines.append("Тепер:\n" + fmt_intervals(tomorrow_intervals))
             lines.append(f"Усього: {total_hours(tomorrow_intervals):g} год")
             lines += outage_tail(tomorrow_intervals, tomorrow_str)
-            send("\n".join(lines), token, chat)
+            send("\n".join(lines), chat)
 
         state[key_tomorrow] = tomorrow_intervals
-        check_alerts(tomorrow_str, tomorrow_intervals, state, day_start_ts(tomorrow_str), token, chat)
+        check_alerts(tomorrow_str, tomorrow_intervals, state, day_start_ts(tomorrow_str), chat)
 
     return state
 
@@ -551,21 +539,20 @@ def main():
         state = {}
 
     # Домашня черга 4.2
-    if TG_TOKEN_HOME and TG_CHAT_HOME:
-        state = run_for_queue(QUEUE_HOME, TG_TOKEN_HOME, TG_CHAT_HOME, state)
+    if TG_CHAT_HOME:
+        state = run_for_queue("4.2", TG_CHAT_HOME, state)
     else:
-        print("[!] Домашня черга 4.2: TG_TOKEN/TG_CHAT не задано", file=sys.stderr)
+        print("[!] Домашня черга 4.2: TG_CHAT не задано", file=sys.stderr)
 
     # Робоча черга 3.2
-    if TG_TOKEN_WORK and TG_CHAT_WORK:
-        state = run_for_queue(QUEUE_WORK, TG_TOKEN_WORK, TG_CHAT_WORK, state)
+    if TG_CHAT_WORK:
+        state = run_for_queue("3.2", TG_CHAT_WORK, state)
     else:
-        print("[!] Робоча черга 3.2: TG_TOKEN_WORK/TG_CHAT_WORK не задано", file=sys.stderr)
+        print("[!] Робоча черга 3.2: TG_CHAT_WORK не задано", file=sys.stderr)
 
-    # Зберігаємо стан
     now = datetime.now(TZ)
     day_keys = [k for k in state if ":" in k]
-    for k in day_keys[:-12]:  # зберігаємо останні 12 ключів (6 днів × 2 черги)
+    for k in day_keys[:-12]:
         del state[k]
     state["last_check"] = now.strftime("%Y-%m-%d %H:%M:%S")
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
