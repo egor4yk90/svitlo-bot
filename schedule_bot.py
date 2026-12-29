@@ -32,10 +32,9 @@ VNPROGR_URL = "https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main
 
 STATE_FILE = Path(__file__).with_name("state.json")
 
-# Один бот, два чати
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
-TG_CHAT_HOME = os.environ.get("TG_CHAT", "")        # домашній чат (4.2)
-TG_CHAT_WORK = os.environ.get("TG_CHAT_WORK", "")   # робочий чат (3.2)
+TG_CHAT_HOME = os.environ.get("TG_CHAT", "")
+TG_CHAT_WORK = os.environ.get("TG_CHAT_WORK", "")
 
 KOLYBUDE_CLIENT_ID = os.environ.get("KOLYBUDE_CLIENT_ID", "")
 KOLYBUDE_CLIENT_SECRET = os.environ.get("KOLYBUDE_CLIENT_SECRET", "")
@@ -44,6 +43,7 @@ TZ = ZoneInfo("Europe/Kyiv")
 ALERT_WINDOW = 10
 MAX_RETRIES = 3
 REMAINING_THRESHOLD = 0.25
+DEBOUNCE_MINUTES = 30  # не надсилати "змінився" частіше ніж раз на 30 хв
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -477,6 +477,15 @@ def run_for_queue(queue, chat, state):
         old_f = future_only(old_today, today_str) if old_today else None
         new_f = future_only(today_intervals, today_str)
 
+        # Дебаунс: перевіряємо час останнього повідомлення про зміну
+        last_change_key = f"last_change:{today_str}"
+        last_change_time = state.get(last_change_key)
+        should_debounce = False
+        if last_change_time:
+            last_dt = datetime.fromisoformat(last_change_time)
+            if (now - last_dt).total_seconds() < DEBOUNCE_MINUTES * 60:
+                should_debounce = True
+
         if not old_today:
             if today_intervals:
                 msg = (f"Черга {queue}, сьогодні ({today_str}):\n"
@@ -484,18 +493,23 @@ def run_for_queue(queue, chat, state):
                        f"Усього: {total_hours(today_intervals):g} год без світла")
                 msg += "\n" + "\n".join(outage_tail(today_intervals, today_str))
                 send(msg, chat)
+                state[last_change_key] = now.isoformat()
         elif set(old_f or []) != set(new_f):
-            added = [i for i in new_f if i not in (old_f or [])]
-            removed = [i for i in (old_f or []) if i not in new_f]
-            lines = [f"Графік {queue} змінився, сьогодні ({today_str})"]
-            if added:
-                lines.append("Додано:\n" + fmt_intervals(added))
-            if removed:
-                lines.append("Прибрано:\n" + fmt_intervals(removed))
-            lines.append("Тепер:\n" + fmt_intervals(today_intervals))
-            lines.append(f"Усього: {total_hours(today_intervals):g} год")
-            lines += outage_tail(today_intervals, today_str)
-            send("\n".join(lines), chat)
+            if should_debounce:
+                print(f"[!] {queue}: дебаунс (минуло < {DEBOUNCE_MINUTES} хв), пропускаю", file=sys.stderr)
+            else:
+                added = [i for i in new_f if i not in (old_f or [])]
+                removed = [i for i in (old_f or []) if i not in new_f]
+                lines = [f"Графік {queue} змінився, сьогодні ({today_str})"]
+                if added:
+                    lines.append("Додано:\n" + fmt_intervals(added))
+                if removed:
+                    lines.append("Прибрано:\n" + fmt_intervals(removed))
+                lines.append("Тепер:\n" + fmt_intervals(today_intervals))
+                lines.append(f"Усього: {total_hours(today_intervals):g} год")
+                lines += outage_tail(today_intervals, today_str)
+                send("\n".join(lines), chat)
+                state[last_change_key] = now.isoformat()
 
         state[key_today] = today_intervals
         check_alerts(today_str, today_intervals, state, day_start_ts(today_str), chat)
@@ -506,6 +520,14 @@ def run_for_queue(queue, chat, state):
         old_f = future_only(old_tomorrow, tomorrow_str) if old_tomorrow else None
         new_f = future_only(tomorrow_intervals, tomorrow_str)
 
+        last_change_key = f"last_change:{tomorrow_str}"
+        last_change_time = state.get(last_change_key)
+        should_debounce = False
+        if last_change_time:
+            last_dt = datetime.fromisoformat(last_change_time)
+            if (now - last_dt).total_seconds() < DEBOUNCE_MINUTES * 60:
+                should_debounce = True
+
         if not old_tomorrow:
             if tomorrow_intervals:
                 msg = (f"Черга {queue}, завтра ({tomorrow_str}):\n"
@@ -513,18 +535,23 @@ def run_for_queue(queue, chat, state):
                        f"Усього: {total_hours(tomorrow_intervals):g} год без світла")
                 msg += "\n" + "\n".join(outage_tail(tomorrow_intervals, tomorrow_str))
                 send(msg, chat)
+                state[last_change_key] = now.isoformat()
         elif set(old_f or []) != set(new_f):
-            added = [i for i in new_f if i not in (old_f or [])]
-            removed = [i for i in (old_f or []) if i not in new_f]
-            lines = [f"Графік {queue} змінився, завтра ({tomorrow_str})"]
-            if added:
-                lines.append("Додано:\n" + fmt_intervals(added))
-            if removed:
-                lines.append("Прибрано:\n" + fmt_intervals(removed))
-            lines.append("Тепер:\n" + fmt_intervals(tomorrow_intervals))
-            lines.append(f"Усього: {total_hours(tomorrow_intervals):g} год")
-            lines += outage_tail(tomorrow_intervals, tomorrow_str)
-            send("\n".join(lines), chat)
+            if should_debounce:
+                print(f"[!] {queue}: дебаунс (минуло < {DEBOUNCE_MINUTES} хв), пропускаю", file=sys.stderr)
+            else:
+                added = [i for i in new_f if i not in (old_f or [])]
+                removed = [i for i in (old_f or []) if i not in new_f]
+                lines = [f"Графік {queue} змінився, завтра ({tomorrow_str})"]
+                if added:
+                    lines.append("Додано:\n" + fmt_intervals(added))
+                if removed:
+                    lines.append("Прибрано:\n" + fmt_intervals(removed))
+                lines.append("Тепер:\n" + fmt_intervals(tomorrow_intervals))
+                lines.append(f"Усього: {total_hours(tomorrow_intervals):g} год")
+                lines += outage_tail(tomorrow_intervals, tomorrow_str)
+                send("\n".join(lines), chat)
+                state[last_change_key] = now.isoformat()
 
         state[key_tomorrow] = tomorrow_intervals
         check_alerts(tomorrow_str, tomorrow_intervals, state, day_start_ts(tomorrow_str), chat)
@@ -538,13 +565,11 @@ def main():
     except (OSError, ValueError):
         state = {}
 
-    # Домашня черга 4.2
     if TG_CHAT_HOME:
         state = run_for_queue("4.2", TG_CHAT_HOME, state)
     else:
         print("[!] Домашня черга 4.2: TG_CHAT не задано", file=sys.stderr)
 
-    # Робоча черга 3.2
     if TG_CHAT_WORK:
         state = run_for_queue("3.2", TG_CHAT_WORK, state)
     else:
