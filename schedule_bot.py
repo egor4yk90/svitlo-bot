@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
 Графік відключень для Вінниці.
-Один бот, два чати:
-  - 4.2 (дім) → TG_CHAT
-  - 3.2 (робота) → TG_CHAT_WORK
+Один бот, два чати, два API ключі:
+  - 4.2 (дім) → TG_CHAT + KOLYBUDE_CLIENT_ID/SECRET
+  - 3.2 (робота) → TG_CHAT_WORK + KOLYBUDE_CLIENT_ID_WORK/SECRET_WORK
 Джерела (пріоритет):
   1. kolybude.com HTML (дзеркало сайту)
-  2. kolybude.com API (резерв)
+  2. kolybude.com API (резерв, окремий ключ для кожної черги)
   3. chaichuk / wattlo / vn-progr (фактичні)
 Залежності: pip install requests tzdata beautifulsoup4
 """
@@ -32,18 +32,22 @@ VNPROGR_URL = "https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main
 
 STATE_FILE = Path(__file__).with_name("state.json")
 
+# Один бот, два чати
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT_HOME = os.environ.get("TG_CHAT", "")
 TG_CHAT_WORK = os.environ.get("TG_CHAT_WORK", "")
 
-KOLYBUDE_CLIENT_ID = os.environ.get("KOLYBUDE_CLIENT_ID", "")
-KOLYBUDE_CLIENT_SECRET = os.environ.get("KOLYBUDE_CLIENT_SECRET", "")
+# Два API ключі kolybude (по одному на чергу)
+KOLYBUDE_CLIENT_ID_HOME = os.environ.get("KOLYBUDE_CLIENT_ID", "")
+KOLYBUDE_CLIENT_SECRET_HOME = os.environ.get("KOLYBUDE_CLIENT_SECRET", "")
+KOLYBUDE_CLIENT_ID_WORK = os.environ.get("KOLYBUDE_CLIENT_ID_WORK", "")
+KOLYBUDE_CLIENT_SECRET_WORK = os.environ.get("KOLYBUDE_CLIENT_SECRET_WORK", "")
 
 TZ = ZoneInfo("Europe/Kyiv")
 ALERT_WINDOW = 10
 MAX_RETRIES = 3
 REMAINING_THRESHOLD = 0.25
-DEBOUNCE_MINUTES = 30  # не надсилати "змінився" частіше ніж раз на 30 хв
+DEBOUNCE_MINUTES = 30
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -206,14 +210,14 @@ def fetch_kolybude_html(queue):
             result[date_str + "_published"] = True
     return result if result else None
 
-def get_kolybude_token():
-    if not KOLYBUDE_CLIENT_ID or not KOLYBUDE_CLIENT_SECRET:
+def get_kolybude_token(client_id, client_secret):
+    if not client_id or not client_secret:
         return None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             r = requests.post(
                 KOLYBUDE_TOKEN_URL,
-                auth=(KOLYBUDE_CLIENT_ID, KOLYBUDE_CLIENT_SECRET),
+                auth=(client_id, client_secret),
                 data={"grant_type": "client_credentials"},
                 timeout=30,
             )
@@ -230,8 +234,8 @@ def get_kolybude_token():
             return None
     return None
 
-def fetch_kolybude_api(queue):
-    token = get_kolybude_token()
+def fetch_kolybude_api(queue, client_id, client_secret):
+    token = get_kolybude_token(client_id, client_secret)
     if not token:
         return None
     data = None
@@ -275,11 +279,11 @@ def fetch_kolybude_api(queue):
         result[ds + "_published"] = bool(published.get("tomorrow", False))
     return result
 
-def fetch_kolybude(queue):
+def fetch_kolybude(queue, client_id, client_secret):
     html = fetch_kolybude_html(queue)
     if html:
         return html
-    return fetch_kolybude_api(queue)
+    return fetch_kolybude_api(queue, client_id, client_secret)
 
 def fetch_chaichuk(queue):
     try:
@@ -420,7 +424,7 @@ def check_alerts(date_str, intervals, state, timestamp, chat):
     state["notified"] = [k for k in notified if k.split("|")[0] in (today, yest)]
 
 # --- Основна логіка для однієї черги ----------------------------------------
-def run_for_queue(queue, chat, state):
+def run_for_queue(queue, chat, client_id, client_secret, state):
     print(f"\n{'='*60}", file=sys.stderr)
     print(f"[*] Черга {queue} → чат {chat}", file=sys.stderr)
     print(f"{'='*60}", file=sys.stderr)
@@ -430,7 +434,7 @@ def run_for_queue(queue, chat, state):
     tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%y")
 
     sources_cache = {}
-    sources_cache["kolybude"] = fetch_kolybude(queue)
+    sources_cache["kolybude"] = fetch_kolybude(queue, client_id, client_secret)
     sources_cache["chaichuk"] = fetch_chaichuk(queue)
     sources_cache["wattlo"] = fetch_wattlo(queue)
 
@@ -477,14 +481,16 @@ def run_for_queue(queue, chat, state):
         old_f = future_only(old_today, today_str) if old_today else None
         new_f = future_only(today_intervals, today_str)
 
-        # Дебаунс: перевіряємо час останнього повідомлення про зміну
         last_change_key = f"last_change:{today_str}"
         last_change_time = state.get(last_change_key)
         should_debounce = False
         if last_change_time:
-            last_dt = datetime.fromisoformat(last_change_time)
-            if (now - last_dt).total_seconds() < DEBOUNCE_MINUTES * 60:
-                should_debounce = True
+            try:
+                last_dt = datetime.fromisoformat(last_change_time)
+                if (now - last_dt).total_seconds() < DEBOUNCE_MINUTES * 60:
+                    should_debounce = True
+            except Exception:
+                pass
 
         if not old_today:
             if today_intervals:
@@ -524,9 +530,12 @@ def run_for_queue(queue, chat, state):
         last_change_time = state.get(last_change_key)
         should_debounce = False
         if last_change_time:
-            last_dt = datetime.fromisoformat(last_change_time)
-            if (now - last_dt).total_seconds() < DEBOUNCE_MINUTES * 60:
-                should_debounce = True
+            try:
+                last_dt = datetime.fromisoformat(last_change_time)
+                if (now - last_dt).total_seconds() < DEBOUNCE_MINUTES * 60:
+                    should_debounce = True
+            except Exception:
+                pass
 
         if not old_tomorrow:
             if tomorrow_intervals:
@@ -565,13 +574,17 @@ def main():
     except (OSError, ValueError):
         state = {}
 
+    # Домашня черга 4.2
     if TG_CHAT_HOME:
-        state = run_for_queue("4.2", TG_CHAT_HOME, state)
+        state = run_for_queue("4.2", TG_CHAT_HOME,
+                              KOLYBUDE_CLIENT_ID_HOME, KOLYBUDE_CLIENT_SECRET_HOME, state)
     else:
         print("[!] Домашня черга 4.2: TG_CHAT не задано", file=sys.stderr)
 
+    # Робоча черга 3.2
     if TG_CHAT_WORK:
-        state = run_for_queue("3.2", TG_CHAT_WORK, state)
+        state = run_for_queue("3.2", TG_CHAT_WORK,
+                              KOLYBUDE_CLIENT_ID_WORK, KOLYBUDE_CLIENT_SECRET_WORK, state)
     else:
         print("[!] Робоча черга 3.2: TG_CHAT_WORK не задано", file=sys.stderr)
 
