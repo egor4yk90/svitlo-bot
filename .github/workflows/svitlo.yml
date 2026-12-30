@@ -10,6 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Show incoming state
+        run: |
+          if [ -f state.json ]; then
+            echo "state.json існує:"; cat state.json
+          else
+            echo "state.json НЕМАЄ (перший запуск)"
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -31,5 +38,7 @@ jobs:
           if ! git diff --cached --quiet; then
             git commit -m "chore: update state.json"
             git pull --rebase origin main || true
-            git push origin HEAD:main || echo "Push failed"
+            git push origin HEAD:main || echo "PUSH FAILED"
+          else
+            echo "state.json не змінився — пуш не потрібен"
           fi
