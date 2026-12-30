@@ -21,6 +21,8 @@ jobs:
           TG_CHAT_WORK: ${{ secrets.TG_CHAT_WORK }}
           KOLYBUDE_CLIENT_ID: ${{ secrets.KOLYBUDE_CLIENT_ID }}
           KOLYBUDE_CLIENT_SECRET: ${{ secrets.KOLYBUDE_CLIENT_SECRET }}
+          KOLYBUDE_CLIENT_ID_WORK: ${{ secrets.KOLYBUDE_CLIENT_ID_WORK }}
+          KOLYBUDE_CLIENT_SECRET_WORK: ${{ secrets.KOLYBUDE_CLIENT_SECRET_WORK }}
       - name: Save state to repo
         run: |
           git config user.name "svitlo-bot"
