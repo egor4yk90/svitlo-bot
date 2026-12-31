@@ -352,7 +352,7 @@ def fetch_vnprogr(queue, timestamp):
         intervals.append(f"{cur:02d}:00-24:00")
     return intervals
 
-# --- Telegram ---------------------------------------------------------------
+# --- Telegram (HTML parse_mode) ---------------------------------------------
 def send(text, chat):
     if not TG_TOKEN or not chat:
         print("[TG] " + text)
@@ -360,7 +360,8 @@ def send(text, chat):
     for cid in [c.strip() for c in chat.split(",") if c.strip()]:
         try:
             requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                          data={"chat_id": cid, "text": text}, timeout=30).raise_for_status()
+                          data={"chat_id": cid, "text": text, "parse_mode": "HTML"},
+                          timeout=30).raise_for_status()
             print(f"[✓] Надіслано до {cid}")
         except Exception as e:
             print(f"[✗] {cid}: {e}", file=sys.stderr)
@@ -392,7 +393,7 @@ def check_alerts(queue, date_str, intervals, state, timestamp, chat):
             delta = (moment - now).total_seconds() / 60
             key = f"{queue}|{date_str}|{iv}|{kind}"
             if 0.5 < delta <= ALERT_WINDOW and key not in notified:
-                msg = f"{emoji} Через ~{round(delta)} хв {verb} світло ({iv}, {date_str}, черга {queue})"
+                msg = f"<b>Черга {queue}</b>\n{emoji} Через ~{round(delta)} хв {verb} світло ({iv}, {date_str})"
                 msg += f"\n🔋 {fmt_remaining(remaining)}"
                 send(msg, chat)
                 notified.append(key)
@@ -459,7 +460,8 @@ def run_for_queue(queue, chat, client_id, client_secret, state):
                 pass
         if not old:
             if today_iv:
-                m = (f"Черга {queue}, сьогодні ({today_str}):\n{fmt_intervals(today_iv)}\n"
+                m = (f"<b>Черга {queue}</b>\n"
+                     f"Сьогодні ({today_str}):\n{fmt_intervals(today_iv)}\n"
                      f"Усього: {total_hours(today_iv):g} год без світла")
                 m += "\n" + "\n".join(outage_tail(today_iv, today_str))
                 send(m, chat)
@@ -470,7 +472,7 @@ def run_for_queue(queue, chat, client_id, client_secret, state):
             else:
                 added = [i for i in new_f if i not in (old_f or [])]
                 removed = [i for i in (old_f or []) if i not in new_f]
-                lines = [f"Графік {queue} змінився, сьогодні ({today_str})"]
+                lines = [f"<b>Черга {queue}</b>\nЗмінився графік, сьогодні ({today_str})"]
                 if added: lines.append("Додано:\n" + fmt_intervals(added))
                 if removed: lines.append("Прибрано:\n" + fmt_intervals(removed))
                 lines.append("Тепер:\n" + fmt_intervals(today_iv))
@@ -498,7 +500,8 @@ def run_for_queue(queue, chat, client_id, client_secret, state):
                 pass
         if not old:
             if tomorrow_iv:
-                m = (f"Черга {queue}, завтра ({tomorrow_str}):\n{fmt_intervals(tomorrow_iv)}\n"
+                m = (f"<b>Черга {queue}</b>\n"
+                     f"Завтра ({tomorrow_str}):\n{fmt_intervals(tomorrow_iv)}\n"
                      f"Усього: {total_hours(tomorrow_iv):g} год без світла")
                 m += "\n" + "\n".join(outage_tail(tomorrow_iv, tomorrow_str))
                 send(m, chat)
@@ -509,7 +512,7 @@ def run_for_queue(queue, chat, client_id, client_secret, state):
             else:
                 added = [i for i in new_f if i not in (old_f or [])]
                 removed = [i for i in (old_f or []) if i not in new_f]
-                lines = [f"Графік {queue} змінився, завтра ({tomorrow_str})"]
+                lines = [f"<b>Черга {queue}</b>\nЗмінився графік, завтра ({tomorrow_str})"]
                 if added: lines.append("Додано:\n" + fmt_intervals(added))
                 if removed: lines.append("Прибрано:\n" + fmt_intervals(removed))
                 lines.append("Тепер:\n" + fmt_intervals(tomorrow_iv))
